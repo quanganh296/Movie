@@ -1,0 +1,28 @@
+appId: com.cineflow.app
+productName: CineFlow
+directories:
+  output: release
+files:
+  - dist/**/*
+  - electron/**/*
+  - package.json
+  - "!node_modules/onnxruntime-web/**"
+  - "!node_modules/onnxruntime-node/bin/napi-v6/darwin/**"
+  - "!node_modules/onnxruntime-node/bin/napi-v6/linux/**"
+  - "!node_modules/onnxruntime-node/bin/napi-v6/win32/arm64/**"
+  - "!node_modules/@img/**"
+  - "!node_modules/sharp/**"
+asarUnpack:
+  - "node_modules/onnxruntime-node/**"
+  - "node_modules/@huggingface/transformers/**"
+win:
+  signAndEditExecutable: false
+  target:
+    - nsis
+    - portable
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  artifactName: CineFlow-Setup-${version}.exe
+portable:
+  artifactName: CineFlow-Portable-${version}.exe

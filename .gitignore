@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Build outputs (published via GitHub Releases to avoid GitHub 100MB file limit)
+dist/
+release/
+
+# Android local build & SDK config
+android/.gradle/
+android/.idea/
+android/build/
+android/app/build/
+android/local.properties
+android/app/src/main/assets/public/
+android/capacitor-cordova-android-plugins/build/
+
+# Logs & OS files
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+.env
+.env.local

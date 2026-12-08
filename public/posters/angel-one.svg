@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720">
+  <defs>
+    <linearGradient id="bg1" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="50%" stop-color="#1e1b4b"/>
+      <stop offset="100%" stop-color="#090d16"/>
+    </linearGradient>
+    <radialGradient id="glow1" cx="65%" cy="38%" r="48%">
+      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.55"/>
+      <stop offset="55%" stop-color="#6366f1" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#090d16" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1280" height="720" fill="url(#bg1)"/>
+  <rect width="1280" height="720" fill="url(#glow1)"/>
+  <circle cx="880" cy="250" r="140" fill="#fbbf24" opacity="0.16"/>
+  <circle cx="880" cy="250" r="88" fill="#fde68a" opacity="0.22"/>
+  <path d="M0 560 Q320 430 660 520 T1280 470 L1280 720 L0 720 Z" fill="#070a12" opacity="0.88"/>
+  <path d="M0 620 Q420 530 840 600 T1280 560 L1280 720 L0 720 Z" fill="#05070d"/>
+  <text x="80" y="610" font-family="system-ui, sans-serif" font-size="78" font-weight="800" fill="#ffffff" letter-spacing="4">ANGEL ONE</text>
+  <text x="84" y="655" font-family="system-ui, sans-serif" font-size="24" font-weight="600" fill="#fbbf24" letter-spacing="6">SCI-FI CINEMA • BILINGUAL DIALOGUE</text>
+</svg>

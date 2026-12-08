@@ -1,0 +1,19 @@
+{
+  "name": "CineFlow — Rạp Phim & Dịch Lời Thoại",
+  "short_name": "CineFlow",
+  "description": "Ứng dụng chiếu phim, quản lý danh sách phát, kho ứng dụng xem phim và hiển thị/dịch lời thoại nhân vật theo thời gian thực.",
+  "start_url": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#07090f",
+  "theme_color": "#07090f",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "categories": ["entertainment", "video", "utilities"]
+}

@@ -1,0 +1,1188 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import Hls from 'hls.js';
+import {
+  ArrowLeft,
+  ArrowRight,
+  ChevronDown,
+  ChevronUp,
+  ExternalLink,
+  Film,
+  Globe,
+  GripHorizontal,
+  Home,
+  Info,
+  Maximize2,
+  Minimize2,
+  PanelLeftClose,
+  PanelLeftOpen,
+  RotateCw,
+  ShieldCheck,
+  ShieldOff,
+  Sparkles,
+  Subtitles,
+} from 'lucide-react';
+import type {
+  AppSettings,
+  DetectedSubtitleTrack,
+  DialogueLine,
+  ExternalApp,
+} from '../../types';
+import { SiteListPanel } from './SiteListPanel';
+import { BottomDialogueTranslator } from './BottomDialogueTranslator';
+import { useMovieAudioTranslator } from '../../hooks/useMovieAudioTranslator';
+import {
+  createId,
+  extractYouTubeId,
+  formatDuration,
+  normalizeUrl,
+} from '../../utils/mediaUtils';
+import { parseSubtitleFile } from '../../utils/subtitleParser';
+import {
+  translateAllDialogues,
+  translateContextualDialogue,
+} from '../../utils/translator';
+
+interface WebMovieWorkspaceProps {
+  sites: ExternalApp[];
+  selectedSiteId: string | null;
+  settings: AppSettings;
+  onSelectSiteId: (siteId: string | null) => void;
+  onQuickAddSite: (name: string, url: string) => ExternalApp;
+  onOpenDetailedAdd: () => void;
+  onEditSite: (site: ExternalApp) => void;
+  onTogglePinSite: (site: ExternalApp) => void;
+  onDeleteSite: (siteId: string) => void;
+  onUpdateSettings: (patch: Partial<AppSettings>) => void;
+  onOpenSettings: () => void;
+}
+
+interface WebviewVideoState {
+  hasVideo: boolean;
+  hasDirectVideo: boolean;
+  hasVideoIframe: boolean;
+  isPlaying: boolean;
+  currentTime: number;
+  duration: number;
+  title: string;
+  url: string;
+  trackCount: number;
+  cinemaFocusEnabled: boolean;
+}
+
+export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
+  sites,
+  selectedSiteId,
+  settings,
+  onSelectSiteId,
+  onQuickAddSite,
+  onOpenDetailedAdd,
+  onEditSite,
+  onTogglePinSite,
+  onDeleteSite,
+  onUpdateSettings,
+  onOpenSettings,
+}) => {
+  const isElectron = Boolean(window.electronAPI?.isElectron);
+
+  const activeSite = useMemo(
+    () => sites.find((s) => s.id === selectedSiteId) || sites[0] || null,
+    [sites, selectedSiteId]
+  );
+
+  // Layout states
+  const [showSiteListDesktop, setShowSiteListDesktop] = useState(true);
+  const [showSiteDrawerMobile, setShowSiteDrawerMobile] = useState(false);
+  const [showDialoguePane, setShowDialoguePane] = useState(true);
+  const [topPanePercent, setTopPanePercent] = useState<number>(() =>
+    typeof window !== 'undefined' && window.innerWidth < 768 ? 44 : 58
+  );
+  const [isDraggingSplit, setIsDraggingSplit] = useState(false);
+
+  // Browser navigation state
+  const [currentUrl, setCurrentUrl] = useState(activeSite?.url || 'https://www.youtube.com');
+  const [addressDraft, setAddressDraft] = useState(activeSite?.url || 'https://www.youtube.com');
+  const [pageTitle, setPageTitle] = useState(activeSite?.name || 'CineFlow Web');
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [webviewPreloadUrl, setWebviewPreloadUrl] = useState<string>('');
+  const [blockedPopups, setBlockedPopups] = useState(0);
+  const [focusMessage, setFocusMessage] = useState<string | null>(null);
+  const [hideWebIframeHint, setHideWebIframeHint] = useState(false);
+
+  // Detected video state from webview preload
+  const [videoState, setVideoState] = useState<WebviewVideoState>({
+    hasVideo: false,
+    hasDirectVideo: false,
+    hasVideoIframe: false,
+    isPlaying: false,
+    currentTime: 0,
+    duration: 0,
+    title: '',
+    url: '',
+    trackCount: 0,
+    cinemaFocusEnabled: false,
+  });
+
+  // Subtitle / Dialogue states
+  const [detectedTracks, setDetectedTracks] = useState<DetectedSubtitleTrack[]>([]);
+  const [loadingTrackUrl, setLoadingTrackUrl] = useState<string | null>(null);
+  const [syncedScript, setSyncedScript] = useState<DialogueLine[]>([]);
+  const [scriptLabel, setScriptLabel] = useState<string | null>(null);
+  const [subtitleOffset, setSubtitleOffset] = useState(0);
+  const [isBatchTranslating, setIsBatchTranslating] = useState(false);
+  const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
+  const [liveHistory, setLiveHistory] = useState<DialogueLine[]>([]);
+
+  // Refs for webview, split drag, HLS direct video, and async callbacks
+  const webviewContainerRef = useRef<HTMLDivElement>(null);
+  const webviewElRef = useRef<any>(null);
+  const splitStageRef = useRef<HTMLDivElement>(null);
+  const directVideoRef = useRef<HTMLVideoElement>(null);
+  const settingsRef = useRef(settings);
+  const videoStateRef = useRef(videoState);
+  const liveHistoryRef = useRef(liveHistory);
+  const pageTitleRef = useRef(pageTitle);
+  const autoSplitTriggeredUrlRef = useRef<string>('');
+  const autoFocusTriggeredUrlRef = useRef<string>('');
+  const captionDebounceRef = useRef<number | null>(null);
+  const translatingScriptIdsRef = useRef<Set<string>>(new Set());
+
+  settingsRef.current = settings;
+  videoStateRef.current = videoState;
+  liveHistoryRef.current = liveHistory;
+  pageTitleRef.current = pageTitle;
+
+  // Fetch webview preload file:// path once in Electron
+  useEffect(() => {
+    if (!isElectron || !window.electronAPI?.getWebviewPreload) return;
+    window.electronAPI
+      .getWebviewPreload()
+      .then((url) => setWebviewPreloadUrl(url))
+      .catch(() => {});
+  }, [isElectron]);
+
+  // Sync popup blocker setting to Electron main process
+  useEffect(() => {
+    if (!isElectron || !window.electronAPI?.setPopupBlocker) return;
+    window.electronAPI.setPopupBlocker(settings.blockWebPopups).catch(() => {});
+  }, [isElectron, settings.blockWebPopups]);
+
+  // Listen to Electron network subtitle sniffer & popup blocker notifications
+  useEffect(() => {
+    if (!isElectron || !window.electronAPI) return;
+    const unsubSub = window.electronAPI.onSubtitleTrackDetected((track) => {
+      setDetectedTracks((prev) => {
+        if (prev.some((t) => t.url === track.url)) return prev;
+        return [track, ...prev].slice(0, 12);
+      });
+    });
+    const unsubPop = window.electronAPI.onPopupBlocked(() => {
+      setBlockedPopups((n) => n + 1);
+    });
+    return () => {
+      unsubSub();
+      unsubPop();
+    };
+  }, [isElectron]);
+
+  // Switch site when activeSite changes
+  useEffect(() => {
+    if (!activeSite) return;
+    setCurrentUrl(activeSite.url);
+    setAddressDraft(activeSite.url);
+    setPageTitle(activeSite.name);
+    setDetectedTracks([]);
+    setBlockedPopups(0);
+    setVideoState((prev) => ({
+      ...prev,
+      hasVideo: false,
+      isPlaying: false,
+      currentTime: 0,
+      duration: 0,
+      cinemaFocusEnabled: false,
+    }));
+  }, [activeSite?.id]);
+
+  // Helper: translate a live dialogue line with rolling context and update state
+  const translateAndStoreLiveLine = useCallback(
+    async (lineId: string, originalText: string, speaker?: string) => {
+      const recent = liveHistoryRef.current
+        .filter((l) => l.id !== lineId && l.translatedText)
+        .slice(0, 6)
+        .reverse()
+        .map((l) => ({
+          speaker: l.speaker,
+          originalText: l.originalText,
+          translatedText: l.translatedText,
+        }));
+
+      try {
+        const res = await translateContextualDialogue(
+          originalText,
+          settingsRef.current,
+          {
+            movieTitle: videoStateRef.current.title || pageTitleRef.current,
+            recentHistory: recent,
+          },
+          speaker
+        );
+        setLiveHistory((prev) =>
+          prev.map((item) =>
+            item.id === lineId
+              ? {
+                  ...item,
+                  translatedText: res.translatedText,
+                  note: res.note || item.note,
+                  isTranslating: false,
+                }
+              : item
+          )
+        );
+      } catch {
+        setLiveHistory((prev) =>
+          prev.map((item) =>
+            item.id === lineId ? { ...item, isTranslating: false } : item
+          )
+        );
+      }
+    },
+    []
+  );
+
+  // Smart live DOM / WebVTT caption ingestion with streaming prefix stabilization
+  const handleIncomingWebCaption = useCallback(
+    (rawText: string, timeSec: number, source: string) => {
+      const cleaned = rawText.trim();
+      if (!cleaned) return;
+
+      const latest = liveHistoryRef.current[0];
+      const now = Date.now();
+
+      // Skip exact duplicate of latest line
+      if (latest && latest.originalText.toLowerCase() === cleaned.toLowerCase()) {
+        return;
+      }
+
+      // Check if streaming caption is incrementally expanding the latest line (common on YouTube auto-CC)
+      const isIncrementalUpdate =
+        latest &&
+        latest.source === source &&
+        cleaned.length > latest.originalText.length &&
+        cleaned.toLowerCase().startsWith(latest.originalText.toLowerCase().slice(0, 18)) &&
+        Math.abs((timeSec || 0) - latest.startTime) < 6;
+
+      if (isIncrementalUpdate && latest) {
+        const lineId = latest.id;
+        setLiveHistory((prev) =>
+          prev.map((item) =>
+            item.id === lineId
+              ? { ...item, originalText: cleaned, isTranslating: true }
+              : item
+          )
+        );
+
+        if (captionDebounceRef.current) window.clearTimeout(captionDebounceRef.current);
+        const isSentenceDone = /[.?!。？！]$/.test(cleaned);
+        captionDebounceRef.current = window.setTimeout(
+          () => {
+            void translateAndStoreLiveLine(lineId, cleaned, latest.speaker);
+          },
+          isSentenceDone ? 120 : 480
+        );
+        return;
+      }
+
+      const id = createId(`cap-${now.toString(36)}`);
+      const newLine: DialogueLine = {
+        id,
+        startTime: timeSec || videoStateRef.current.currentTime || 0,
+        endTime: (timeSec || videoStateRef.current.currentTime || 0) + 4,
+        originalText: cleaned,
+        isTranslating: true,
+        isLive: true,
+        source,
+      };
+      setLiveHistory((prev) => [newLine, ...prev].slice(0, 120));
+
+      if (captionDebounceRef.current) window.clearTimeout(captionDebounceRef.current);
+      const isSentenceDone = /[.?!。？！]$/.test(cleaned);
+      captionDebounceRef.current = window.setTimeout(
+        () => {
+          void translateAndStoreLiveLine(id, cleaned);
+        },
+        isSentenceDone ? 80 : 320
+      );
+    },
+    [translateAndStoreLiveLine]
+  );
+
+  // Audio Capture & Real-time Translation Hook (PC Loopback / Mic / Browser Speech)
+  const audio = useMovieAudioTranslator({
+    settings,
+    movieTitle: videoState.title || pageTitle,
+    getCurrentTime: () => videoStateRef.current.currentTime,
+    getRecentHistory: () =>
+      liveHistoryRef.current
+        .slice(0, 6)
+        .reverse()
+        .map((l) => ({
+          speaker: l.speaker,
+          originalText: l.originalText,
+          translatedText: l.translatedText,
+        })),
+    onLineCaptured: (line) => {
+      setLiveHistory((prev) => [line, ...prev].slice(0, 120));
+      setShowDialoguePane(true);
+    },
+  });
+
+  // Mount native Electron <webview> cleanly with preload bridge
+  useEffect(() => {
+    if (!isElectron || !webviewContainerRef.current) return;
+    if (!webviewPreloadUrl) return;
+
+    const container = webviewContainerRef.current;
+    container.innerHTML = '';
+
+    const wv: any = document.createElement('webview');
+    wv.setAttribute('src', currentUrl);
+    wv.setAttribute('partition', 'persist:cineflow_apps');
+    wv.setAttribute('preload', webviewPreloadUrl);
+    wv.setAttribute('allowpopups', 'false');
+    wv.style.width = '100%';
+    wv.style.height = '100%';
+    wv.style.border = '0';
+    wv.style.background = '#000';
+
+    const onNavigate = (e: any) => {
+      if (e?.url) {
+        setAddressDraft(e.url);
+      }
+    };
+
+    const onTitleUpdated = (e: any) => {
+      if (e?.title) setPageTitle(e.title);
+    };
+
+    const onIpcMessage = (event: any) => {
+      const channel = event?.channel;
+      const payload = event?.args?.[0];
+      if (!channel || !payload) return;
+
+      if (channel === 'cineflow:video-state') {
+        setVideoState(payload as WebviewVideoState);
+        if (payload.title) setPageTitle(payload.title);
+
+        // Auto-open split dialogue pane when a movie starts playing!
+        if (
+          payload.isPlaying &&
+          settingsRef.current.autoOpenSplitOnVideo &&
+          autoSplitTriggeredUrlRef.current !== payload.url
+        ) {
+          autoSplitTriggeredUrlRef.current = payload.url;
+          setShowDialoguePane(true);
+        }
+
+        // Optional auto-focus movie screen when playback starts
+        if (
+          payload.isPlaying &&
+          settingsRef.current.autoFocusVideoOnPlay &&
+          !payload.cinemaFocusEnabled &&
+          autoFocusTriggeredUrlRef.current !== payload.url
+        ) {
+          autoFocusTriggeredUrlRef.current = payload.url;
+          try {
+            wv.send('cineflow:toggle-cinema-focus', true);
+          } catch {
+            // ignore
+          }
+        }
+      } else if (channel === 'cineflow:live-caption') {
+        handleIncomingWebCaption(payload.text, payload.currentTime || 0, payload.source || 'dom-caption');
+      } else if (channel === 'cineflow:cinema-focus-changed') {
+        setVideoState((prev) => ({
+          ...prev,
+          cinemaFocusEnabled: Boolean(payload.enabled),
+        }));
+        if (payload.reason) {
+          setFocusMessage(payload.reason);
+          window.setTimeout(() => setFocusMessage(null), 4000);
+        }
+      } else if (channel === 'cineflow:text-selected') {
+        if (payload.text) {
+          setShowDialoguePane(true);
+          handleIncomingWebCaption(payload.text, videoStateRef.current.currentTime, 'selected-text');
+        }
+      }
+    };
+
+    wv.addEventListener('did-navigate', onNavigate);
+    wv.addEventListener('did-navigate-in-page', onNavigate);
+    wv.addEventListener('page-title-updated', onTitleUpdated);
+    wv.addEventListener('ipc-message', onIpcMessage);
+
+    container.appendChild(wv);
+    webviewElRef.current = wv;
+
+    return () => {
+      wv.removeEventListener('did-navigate', onNavigate);
+      wv.removeEventListener('did-navigate-in-page', onNavigate);
+      wv.removeEventListener('page-title-updated', onTitleUpdated);
+      wv.removeEventListener('ipc-message', onIpcMessage);
+      webviewElRef.current = null;
+      container.innerHTML = '';
+    };
+  }, [isElectron, webviewPreloadUrl, currentUrl, reloadNonce, handleIncomingWebCaption]);
+
+  // Direct HTML5 / HLS video support when in Web/Mobile mode with direct stream URL
+  const directYoutubeId = !isElectron ? extractYouTubeId(currentUrl) : null;
+  const isDirectVideoUrl =
+    !isElectron && /\.(mp4|webm|mov|m3u8)(\?|$|#)/i.test(currentUrl.trim());
+
+  useEffect(() => {
+    if (!isDirectVideoUrl || !directVideoRef.current) return;
+    const video = directVideoRef.current;
+    let hls: Hls | null = null;
+    if (/\.m3u8(\?|$|#)/i.test(currentUrl) && Hls.isSupported()) {
+      hls = new Hls();
+      hls.loadSource(currentUrl);
+      hls.attachMedia(video);
+    } else {
+      video.src = currentUrl;
+    }
+    const onTime = () => {
+      setVideoState((prev) => ({
+        ...prev,
+        hasVideo: true,
+        hasDirectVideo: true,
+        isPlaying: !video.paused,
+        currentTime: video.currentTime || 0,
+        duration: video.duration || 0,
+      }));
+    };
+    video.addEventListener('timeupdate', onTime);
+    video.addEventListener('play', onTime);
+    video.addEventListener('pause', onTime);
+    return () => {
+      video.removeEventListener('timeupdate', onTime);
+      video.removeEventListener('play', onTime);
+      video.removeEventListener('pause', onTime);
+      hls?.destroy();
+    };
+  }, [isDirectVideoUrl, currentUrl]);
+
+  // Auto-translate upcoming lines in syncedScript smoothly as movie plays!
+  useEffect(() => {
+    if (syncedScript.length === 0 || isBatchTranslating) return;
+    const effTime = Math.max(0, videoState.currentTime + subtitleOffset);
+    const currentIdx = syncedScript.findIndex(
+      (l) => effTime >= l.startTime - 1 && effTime <= l.endTime + 1
+    );
+    const startIndex = currentIdx >= 0 ? currentIdx : 0;
+    const windowLines = syncedScript.slice(startIndex, startIndex + 4);
+    const toTranslate = windowLines.filter(
+      (l) => !l.translatedText?.trim() && !translatingScriptIdsRef.current.has(l.id)
+    );
+    if (toTranslate.length === 0) return;
+
+    toTranslate.forEach((line) => {
+      translatingScriptIdsRef.current.add(line.id);
+      const lineIdx = syncedScript.findIndex((x) => x.id === line.id);
+      const prevLines = syncedScript
+        .slice(Math.max(0, lineIdx - 5), lineIdx)
+        .filter((x) => x.translatedText)
+        .map((x) => ({
+          speaker: x.speaker,
+          originalText: x.originalText,
+          translatedText: x.translatedText,
+        }));
+
+      translateContextualDialogue(
+        line.originalText,
+        settingsRef.current,
+        {
+          movieTitle: videoStateRef.current.title || pageTitleRef.current,
+          recentHistory: prevLines,
+        },
+        line.speaker
+      )
+        .then((res) => {
+          setSyncedScript((prev) =>
+            prev.map((item) =>
+              item.id === line.id
+                ? { ...item, translatedText: res.translatedText, note: res.note || item.note }
+                : item
+            )
+          );
+        })
+        .catch(() => {})
+        .finally(() => {
+          translatingScriptIdsRef.current.delete(line.id);
+        });
+    });
+  }, [syncedScript, videoState.currentTime, subtitleOffset, isBatchTranslating]);
+
+  // Broadcast live spotlight & history to PC -> Mobile LAN Companion Server
+  useEffect(() => {
+    if (!isElectron || !window.electronAPI?.broadcastCompanion) return;
+    const effTime = Math.max(0, videoState.currentTime + subtitleOffset);
+    const activeScriptLine =
+      syncedScript.length > 0
+        ? syncedScript.find((l) => effTime >= l.startTime && effTime <= l.endTime) || syncedScript[0]
+        : null;
+    const cur = activeScriptLine || liveHistory[0] || null;
+    const histSource = syncedScript.length > 0 ? syncedScript.slice(0, 35) : liveHistory.slice(0, 35);
+
+    window.electronAPI
+      .broadcastCompanion({
+        movieTitle: videoState.title || pageTitle || 'CineFlow PC',
+        siteName: activeSite?.name || '',
+        currentLine: cur
+          ? {
+              speaker: cur.speaker,
+              originalText: cur.originalText,
+              translatedText: cur.translatedText,
+              note: cur.note,
+              timeLabel: cur.startTime > 0 ? formatDuration(cur.startTime) : '',
+            }
+          : null,
+        history: histSource.map((l) => ({
+          speaker: l.speaker,
+          originalText: l.originalText,
+          translatedText: l.translatedText,
+          note: l.note,
+          timeLabel: l.startTime > 0 ? formatDuration(l.startTime) : '',
+        })),
+        sites: sites.map((s) => ({ name: s.name, url: s.url, iconEmoji: s.iconEmoji })),
+      })
+      .catch(() => {});
+  }, [
+    isElectron,
+    videoState.title,
+    videoState.currentTime,
+    pageTitle,
+    activeSite?.name,
+    syncedScript,
+    subtitleOffset,
+    liveHistory,
+    sites,
+  ]);
+
+  // Resizable Split Drag Handlers (Mouse + Touch)
+  useEffect(() => {
+    if (!isDraggingSplit) return;
+
+    const handleMove = (clientY: number) => {
+      const container = splitStageRef.current;
+      if (!container) return;
+      const rect = container.getBoundingClientRect();
+      if (rect.height <= 0) return;
+      const pct = ((clientY - rect.top) / rect.height) * 100;
+      setTopPanePercent(Math.max(25, Math.min(82, Math.round(pct))));
+    };
+
+    const onMouseMove = (e: MouseEvent) => handleMove(e.clientY);
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches[0]) handleMove(e.touches[0].clientY);
+    };
+    const onUp = () => setIsDraggingSplit(false);
+
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onUp);
+    window.addEventListener('touchmove', onTouchMove, { passive: true });
+    window.addEventListener('touchend', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('touchmove', onTouchMove);
+      window.removeEventListener('touchend', onUp);
+    };
+  }, [isDraggingSplit]);
+
+  // Browser actions
+  const handleNavigateSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const normalized = normalizeUrl(addressDraft);
+    if (!normalized) return;
+    setCurrentUrl(normalized);
+  };
+
+  const handleGoBack = () => {
+    try {
+      if (webviewElRef.current?.canGoBack?.()) webviewElRef.current.goBack();
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleGoForward = () => {
+    try {
+      if (webviewElRef.current?.canGoForward?.()) webviewElRef.current.goForward();
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleReload = () => {
+    if (isElectron && webviewElRef.current?.reload) {
+      try {
+        webviewElRef.current.reload();
+        return;
+      } catch {
+        // fallback
+      }
+    }
+    setReloadNonce((n) => n + 1);
+  };
+
+  const handleToggleCinemaFocus = () => {
+    if (!isElectron || !webviewElRef.current) {
+      setFocusMessage('Tính năng Phóng to khung video web hoạt động trên bản PC Desktop (Electron).');
+      window.setTimeout(() => setFocusMessage(null), 3500);
+      return;
+    }
+    const next = !videoState.cinemaFocusEnabled;
+    try {
+      webviewElRef.current.send('cineflow:toggle-cinema-focus', next);
+      if (next) setShowDialoguePane(true);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleEnableNativeCaptions = () => {
+    if (isElectron && webviewElRef.current) {
+      try {
+        webviewElRef.current.send('cineflow:enable-native-captions');
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const handleSeekWebVideo = (timeSec: number) => {
+    if (isElectron && webviewElRef.current) {
+      try {
+        webviewElRef.current.send('cineflow:seek-video', timeSec);
+      } catch {
+        // ignore
+      }
+    } else if (directVideoRef.current) {
+      directVideoRef.current.currentTime = timeSec;
+    }
+  };
+
+  const handleLoadDetectedTrack = async (track: DetectedSubtitleTrack) => {
+    if (!window.electronAPI?.fetchSubtitle) return;
+    setLoadingTrackUrl(track.url);
+    try {
+      const { text } = await window.electronAPI.fetchSubtitle(track.url);
+      const { dialogues } = parseSubtitleFile(text, track.label);
+      if (dialogues.length > 0) {
+        setSyncedScript(dialogues);
+        setScriptLabel(track.label);
+        setSubtitleOffset(0);
+        setShowDialoguePane(true);
+      } else {
+        setFocusMessage('Tệp phụ đề bắt được chưa đúng định dạng văn bản (.vtt/.srt/timedtext).');
+        window.setTimeout(() => setFocusMessage(null), 3500);
+      }
+    } catch (err: any) {
+      setFocusMessage(err?.message || 'Không tải được phụ đề từ trang web.');
+      window.setTimeout(() => setFocusMessage(null), 3500);
+    } finally {
+      setLoadingTrackUrl(null);
+    }
+  };
+
+  const handleBatchTranslateScript = async () => {
+    if (syncedScript.length === 0 || isBatchTranslating) return;
+    setIsBatchTranslating(true);
+    setBatchProgress({ done: 0, total: syncedScript.length });
+    try {
+      const map = await translateAllDialogues(
+        syncedScript,
+        [],
+        settings,
+        (done, total, partial) => {
+          setBatchProgress({ done, total });
+          setSyncedScript((prev) =>
+            prev.map((l) => (partial[l.id] ? { ...l, translatedText: partial[l.id] } : l))
+          );
+        },
+        true,
+        videoState.title || pageTitle
+      );
+      setSyncedScript((prev) =>
+        prev.map((l) => (map[l.id] ? { ...l, translatedText: map[l.id] } : l))
+      );
+    } finally {
+      setIsBatchTranslating(false);
+      setBatchProgress(null);
+    }
+  };
+
+  const handleSubmitManualText = async (text: string, speaker?: string) => {
+    const cleaned = text.trim();
+    if (!cleaned) return;
+    const id = createId('man');
+    const newLine: DialogueLine = {
+      id,
+      startTime: videoState.currentTime || 0,
+      endTime: (videoState.currentTime || 0) + 4,
+      speaker,
+      originalText: cleaned,
+      isTranslating: true,
+      isLive: true,
+      source: 'manual',
+    };
+    setLiveHistory((prev) => [newLine, ...prev].slice(0, 120));
+    await translateAndStoreLiveLine(id, cleaned, speaker);
+  };
+
+  const handleUpdateLineTranslation = (lineId: string, translatedText: string, note?: string) => {
+    setSyncedScript((prev) =>
+      prev.map((l) => (l.id === lineId ? { ...l, translatedText, note: note ?? l.note } : l))
+    );
+    setLiveHistory((prev) =>
+      prev.map((l) =>
+        l.id === lineId ? { ...l, translatedText, note: note ?? l.note, isTranslating: false } : l
+      )
+    );
+  };
+
+  const handleRetranslateLine = async (line: DialogueLine) => {
+    handleUpdateLineTranslation(line.id, 'Đang dịch lại...', line.note);
+    const res = await translateContextualDialogue(
+      line.originalText,
+      settings,
+      {
+        movieTitle: videoState.title || pageTitle,
+        recentHistory: liveHistory
+          .filter((x) => x.id !== line.id && x.translatedText)
+          .slice(0, 6)
+          .reverse()
+          .map((x) => ({
+            speaker: x.speaker,
+            originalText: x.originalText,
+            translatedText: x.translatedText,
+          })),
+      },
+      line.speaker
+    );
+    handleUpdateLineTranslation(line.id, res.translatedText, res.note);
+  };
+
+  const navigateToSite = useCallback((site: ExternalApp) => {
+    onSelectSiteId(site.id);
+    setPageTitle(site.name);
+    setAddressDraft(site.url);
+    setDetectedTracks([]);
+    if (site.url === currentUrl) {
+      if (isElectron && webviewElRef.current?.loadURL) {
+        try {
+          webviewElRef.current.loadURL(site.url);
+        } catch {
+          setReloadNonce((n) => n + 1);
+        }
+      } else {
+        setReloadNonce((n) => n + 1);
+      }
+    } else {
+      setCurrentUrl(site.url);
+    }
+  }, [currentUrl, isElectron, onSelectSiteId]);
+
+  const handleOpenExternal = () => {
+    if (window.electronAPI?.openExternal) {
+      window.electronAPI.openExternal(addressDraft || currentUrl);
+    } else {
+      window.open(addressDraft || currentUrl, '_blank', 'noopener,noreferrer');
+    }
+  };
+
+  return (
+    <div className="relative flex h-[calc(100vh-4.6rem)] md:h-[calc(100vh-1.5rem)] rounded-2xl overflow-hidden border border-white/10 bg-[#070b14] shadow-2xl">
+      {/* DESKTOP LEFT PANEL: MOVIE SITES LINK LIST */}
+      {showSiteListDesktop && (
+        <div className="hidden md:block w-64 lg:w-72 shrink-0 h-full">
+          <SiteListPanel
+            sites={sites}
+            activeSiteId={activeSite?.id || null}
+            onSelectSite={navigateToSite}
+            onQuickAddSite={onQuickAddSite}
+            onOpenDetailedAdd={onOpenDetailedAdd}
+            onEditSite={onEditSite}
+            onTogglePinSite={onTogglePinSite}
+            onDeleteSite={onDeleteSite}
+          />
+        </div>
+      )}
+
+      {/* MOBILE DRAWER FOR MOVIE SITES LIST */}
+      {showSiteDrawerMobile && (
+        <div
+          className="md:hidden fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex"
+          onClick={() => setShowSiteDrawerMobile(false)}
+        >
+          <div className="w-[84%] max-w-xs h-full" onClick={(e) => e.stopPropagation()}>
+            <SiteListPanel
+              sites={sites}
+              activeSiteId={activeSite?.id || null}
+              onSelectSite={(site) => {
+                onSelectSiteId(site.id);
+                setCurrentUrl(site.url);
+                setAddressDraft(site.url);
+                setPageTitle(site.name);
+              }}
+              onQuickAddSite={onQuickAddSite}
+              onOpenDetailedAdd={onOpenDetailedAdd}
+              onEditSite={onEditSite}
+              onTogglePinSite={onTogglePinSite}
+              onDeleteSite={onDeleteSite}
+              onCloseMobileDrawer={() => setShowSiteDrawerMobile(false)}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* MAIN RIGHT STAGE: TOP MOVIE SCREEN + BOTTOM DIALOGUE & TRANSLATION FRAME */}
+      <div className="flex-1 min-w-0 flex flex-col h-full">
+        {/* TOP BROWSER & CINEMA TOOLBAR */}
+        <div className="px-2 py-1.5 sm:px-2.5 sm:py-2 bg-[#101626] border-b border-white/10 flex items-center gap-1 sm:gap-1.5 shrink-0 overflow-x-auto">
+          {/* Toggle Site List (Desktop & Mobile) */}
+          <button
+            onClick={() => {
+              if (window.innerWidth < 768) {
+                setShowSiteDrawerMobile(true);
+              } else {
+                setShowSiteListDesktop((v) => !v);
+              }
+            }}
+            className="px-2 py-1.5 rounded-xl bg-white/8 hover:bg-white/15 text-slate-200 text-xs font-bold flex items-center gap-1 cursor-pointer shrink-0"
+            title="Ẩn/Hiện danh sách trang chiếu phim"
+          >
+            {showSiteListDesktop ? (
+              <PanelLeftClose className="w-4 h-4 text-amber-400" />
+            ) : (
+              <PanelLeftOpen className="w-4 h-4 text-amber-400" />
+            )}
+            <span className="md:hidden text-[11px]">Web</span>
+          </button>
+
+          {/* Back / Forward / Reload / Site Home */}
+          {isElectron && (
+            <div className="flex items-center gap-0.5 shrink-0">
+              <button
+                onClick={handleGoBack}
+                className="p-1.5 rounded-lg hover:bg-white/12 text-slate-300 cursor-pointer"
+                title="Quay lại"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+              </button>
+              <button
+                onClick={handleGoForward}
+                className="p-1.5 rounded-lg hover:bg-white/12 text-slate-300 cursor-pointer"
+                title="Tiến tới"
+              >
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          <button
+            onClick={handleReload}
+            className="p-1.5 rounded-lg hover:bg-white/12 text-slate-300 cursor-pointer shrink-0"
+            title="Tải lại trang"
+          >
+            <RotateCw className="w-3.5 h-3.5" />
+          </button>
+
+          {activeSite && (
+            <button
+              onClick={() => navigateToSite(activeSite)}
+              className="hidden sm:flex p-1.5 rounded-lg hover:bg-white/12 text-slate-300 cursor-pointer shrink-0"
+              title={`Về trang chủ ${activeSite.name}`}
+            >
+              <Home className="w-3.5 h-3.5" />
+            </button>
+          )}
+
+          {/* Editable Address Bar */}
+          <form onSubmit={handleNavigateSubmit} className="flex-1 min-w-[100px] flex items-center">
+            <div className="relative flex-1">
+              <Globe className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={addressDraft}
+                onChange={(e) => setAddressDraft(e.target.value)}
+                placeholder="Nhập đường dẫn trang phim (VD: https://youtube.com)..."
+                className="w-full pl-8 pr-3 py-1.5 rounded-xl bg-slate-950 border border-white/10 text-xs text-slate-100 focus:outline-none focus:border-amber-500/70"
+              />
+            </div>
+          </form>
+
+          {/* Detected Movie Indicator */}
+          {videoState.hasVideo && (
+            <span className="hidden xl:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-[11px] font-bold text-emerald-300 shrink-0">
+              <Film className="w-3.5 h-3.5" />
+              {videoState.isPlaying ? 'Đang chiếu' : 'Đã thấy phim'}
+              {videoState.currentTime > 0 ? ` • ${formatDuration(videoState.currentTime)}` : ''}
+            </span>
+          )}
+
+          {/* Cinema Focus Mode Toggle (Isolate Movie Screen on Top!) */}
+          {isElectron && (
+            <button
+              onClick={handleToggleCinemaFocus}
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-extrabold border transition cursor-pointer shrink-0 ${
+                videoState.cinemaFocusEnabled
+                  ? 'bg-amber-500 text-slate-950 border-amber-400 shadow-lg shadow-amber-500/25'
+                  : videoState.hasVideo
+                    ? 'bg-amber-500/20 hover:bg-amber-500/30 border-amber-500/50 text-amber-300'
+                    : 'bg-white/8 hover:bg-white/15 border-white/10 text-slate-300'
+              }`}
+              title="Phóng to riêng màn hình chiếu phim ở khung trên (ẩn thanh menu/quảng cáo trang web), giữ nguyên khung dịch thoại ở dưới"
+            >
+              {videoState.cinemaFocusEnabled ? (
+                <>
+                  <Minimize2 className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Thoát phóng to</span>
+                </>
+              ) : (
+                <>
+                  <Maximize2 className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Chỉ chiếu phim</span>
+                </>
+              )}
+            </button>
+          )}
+
+          {/* Enable Web Native CC Shortcut */}
+          {isElectron && videoState.hasDirectVideo && (
+            <button
+              onClick={handleEnableNativeCaptions}
+              className="hidden lg:flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-white/8 hover:bg-white/15 text-slate-200 text-xs font-semibold cursor-pointer shrink-0"
+              title="Tự động bật phụ đề (CC) trên trình phát web để bắt lời thoại nhanh nhất"
+            >
+              <Subtitles className="w-3.5 h-3.5 text-sky-400" />
+              Bật CC
+            </button>
+          )}
+
+          {/* Popup Blocker Toggle */}
+          {isElectron && (
+            <button
+              onClick={() => onUpdateSettings({ blockWebPopups: !settings.blockWebPopups })}
+              className={`hidden sm:flex items-center gap-1 px-2 py-1.5 rounded-xl text-xs font-semibold border cursor-pointer shrink-0 ${
+                settings.blockWebPopups
+                  ? 'bg-emerald-500/12 border-emerald-500/30 text-emerald-300'
+                  : 'bg-white/8 border-white/10 text-slate-400'
+              }`}
+              title="Chặn cửa sổ quảng cáo bật lên từ trang web chiếu phim"
+            >
+              {settings.blockWebPopups ? (
+                <ShieldCheck className="w-3.5 h-3.5" />
+              ) : (
+                <ShieldOff className="w-3.5 h-3.5" />
+              )}
+              {blockedPopups > 0 && <span className="text-[10px] font-mono">{blockedPopups}</span>}
+            </button>
+          )}
+
+          {/* Show/Hide Bottom Dialogue Translator */}
+          <button
+            onClick={() => setShowDialoguePane((v) => !v)}
+            className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-extrabold border transition cursor-pointer shrink-0 ${
+              showDialoguePane
+                ? 'bg-violet-500/20 border-violet-500/45 text-violet-200'
+                : 'bg-white/8 border-white/10 text-slate-300 hover:bg-white/15'
+            }`}
+            title="Ẩn/Hiện khung lời thoại & dịch phía dưới"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+            <span className="hidden sm:inline">Khung dịch</span>
+            {showDialoguePane ? (
+              <ChevronDown className="w-3.5 h-3.5" />
+            ) : (
+              <ChevronUp className="w-3.5 h-3.5" />
+            )}
+          </button>
+
+          {/* Open External */}
+          <button
+            onClick={handleOpenExternal}
+            className="p-1.5 rounded-xl bg-white/8 hover:bg-white/15 text-slate-300 cursor-pointer shrink-0"
+            title="Mở trang web bằng trình duyệt ngoài"
+          >
+            <ExternalLink className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        {/* TOAST / FOCUS MESSAGE / WEB-MODE HINT */}
+        {focusMessage && (
+          <div className="px-3 py-1.5 bg-amber-500/15 border-b border-amber-500/30 text-amber-200 text-xs flex items-center justify-between shrink-0">
+            <span>{focusMessage}</span>
+            <button onClick={() => setFocusMessage(null)} className="text-amber-300 font-bold cursor-pointer">
+              ✕
+            </button>
+          </div>
+        )}
+
+        {!isElectron && !directYoutubeId && !isDirectVideoUrl && !hideWebIframeHint && (
+          <div className="px-3 py-1.5 bg-violet-500/12 border-b border-violet-500/25 flex flex-wrap items-center justify-between gap-2 text-[11px] text-violet-200 shrink-0">
+            <div className="flex items-center gap-1.5 min-w-0 flex-1">
+              <Info className="w-3.5 h-3.5 text-violet-400 shrink-0" />
+              <span className="leading-snug">
+                Trên trình duyệt Web/Mobile, một số trang như Netflix/YouTube chặn nhúng iframe. Hãy dán link video YouTube/MP4/HLS trực tiếp, hoặc chạy bản{' '}
+                <strong className="text-white">CineFlow PC (Electron)</strong> để nhúng tự do mọi trang phim &amp; tự bắt phụ đề!
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                onClick={handleOpenExternal}
+                className="px-2 py-0.5 rounded bg-violet-500 text-white font-bold cursor-pointer"
+              >
+                Mở tab ngoài ↗
+              </button>
+              <button
+                onClick={() => setHideWebIframeHint(true)}
+                className="px-1.5 py-0.5 text-slate-400 hover:text-white cursor-pointer"
+              >
+                Ẩn
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* RESIZABLE SPLIT STAGE: TOP (MOVIE SCREEN) + BOTTOM (DIALOGUE & TRANSLATION FRAME) */}
+        <div ref={splitStageRef} className="flex-1 min-h-0 flex flex-col relative overflow-hidden">
+          {/* TOP PANE: MOVIE SCREEN / STREAMING WEBSITE */}
+          <div
+            className="relative bg-black w-full min-h-0 overflow-hidden"
+            style={{
+              height: showDialoguePane ? `${topPanePercent}%` : '100%',
+            }}
+          >
+            {isElectron ? (
+              <div ref={webviewContainerRef} className="w-full h-full" />
+            ) : directYoutubeId ? (
+              <iframe
+                key={`yt-${directYoutubeId}-${reloadNonce}`}
+                src={`https://www.youtube.com/embed/${directYoutubeId}?autoplay=0&rel=0&cc_load_policy=1`}
+                title={pageTitle}
+                className="w-full h-full border-0 bg-black"
+                allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
+                allowFullScreen
+              />
+            ) : isDirectVideoUrl ? (
+              <video
+                ref={directVideoRef}
+                controls
+                playsInline
+                className="w-full h-full bg-black object-contain"
+              />
+            ) : (
+              <iframe
+                key={`${currentUrl}-${reloadNonce}`}
+                src={currentUrl}
+                title={pageTitle}
+                className="w-full h-full border-0 bg-slate-950"
+                allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
+                allowFullScreen
+              />
+            )}
+
+            {/* Shield overlay during split resize drag so webview/iframe never steals mousemove */}
+            {isDraggingSplit && <div className="absolute inset-0 z-30 cursor-row-resize" />}
+          </div>
+
+          {/* DRAGGABLE RESIZE BAR */}
+          {showDialoguePane && (
+            <div
+              onMouseDown={() => setIsDraggingSplit(true)}
+              onTouchStart={() => setIsDraggingSplit(true)}
+              className="h-5 bg-[#12192b] hover:bg-amber-500/20 border-y border-white/12 flex items-center justify-between px-3 cursor-row-resize select-none shrink-0 transition"
+              title="Kéo lên/xuống để chỉnh tỉ lệ Màn hình phim (trên) và Khung dịch thoại (dưới)"
+            >
+              <span className="text-[10px] font-semibold text-slate-400 truncate max-w-[40%]">
+                🎬 {videoState.title || pageTitle}
+              </span>
+              <div className="flex items-center gap-1 text-slate-400">
+                <GripHorizontal className="w-4 h-4 text-amber-400/80" />
+              </div>
+              <div
+                className="flex items-center gap-1"
+                onMouseDown={(e) => e.stopPropagation()}
+                onTouchStart={(e) => e.stopPropagation()}
+              >
+                {[
+                  { label: '70/30', val: 70 },
+                  { label: '58/42', val: 58 },
+                  { label: '45/55', val: 45 },
+                ].map((preset) => (
+                  <button
+                    key={preset.label}
+                    onClick={() => setTopPanePercent(preset.val)}
+                    className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold cursor-pointer ${
+                      Math.abs(topPanePercent - preset.val) <= 3
+                        ? 'bg-amber-500/25 text-amber-300'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* BOTTOM PANE: DIALOGUE & MOST ACCURATE TRANSLATION FRAME */}
+          {showDialoguePane && (
+            <div
+              className="w-full min-h-0 overflow-hidden"
+              style={{
+                height: `calc(${100 - topPanePercent}% - 20px)`,
+              }}
+            >
+              <BottomDialogueTranslator
+                movieTitle={videoState.title || pageTitle}
+                currentTime={videoState.currentTime}
+                isVideoPlaying={videoState.isPlaying}
+                settings={settings}
+                onUpdateSettings={onUpdateSettings}
+                syncedScript={syncedScript}
+                scriptLabel={scriptLabel}
+                subtitleOffset={subtitleOffset}
+                onChangeOffset={(delta) => setSubtitleOffset((v) => +(v + delta).toFixed(2))}
+                onLoadScriptLines={(lines, label) => {
+                  setSyncedScript(lines);
+                  setScriptLabel(label);
+                  setSubtitleOffset(0);
+                }}
+                onClearScript={() => {
+                  setSyncedScript([]);
+                  setScriptLabel(null);
+                  setSubtitleOffset(0);
+                }}
+                onBatchTranslateScript={handleBatchTranslateScript}
+                isBatchTranslating={isBatchTranslating}
+                batchProgress={batchProgress}
+                liveHistory={liveHistory}
+                onSubmitManualText={handleSubmitManualText}
+                onUpdateLineTranslation={handleUpdateLineTranslation}
+                onRetranslateLine={handleRetranslateLine}
+                onClearLiveHistory={() => setLiveHistory([])}
+                onSeekVideo={handleSeekWebVideo}
+                detectedTracks={detectedTracks}
+                onLoadDetectedTrack={handleLoadDetectedTrack}
+                loadingTrackUrl={loadingTrackUrl}
+                audio={audio}
+                onOpenSettings={onOpenSettings}
+              />
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
