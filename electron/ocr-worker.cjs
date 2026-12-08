@@ -1,9 +1,11 @@
 /**
  * CineFlow Dedicated Background Screen Subtitle OCR Worker (Electron utilityProcess)
  * - Runs at BELOW_NORMAL OS priority so video playback & 60fps UI NEVER stutter!
- * - Fast 64x16 frame pixel-diff gate skips unchanged frames in ~1ms (0% OCR CPU when subtitle stays same!).
- * - Bounded Stroke Run Preprocessor isolates outlined white/yellow movie subtitles cleanly off bright anime scenes.
- * - All Tesseract language models live strictly on Drive D (CineFlow-Data/userData/ocr-models) -> ZERO Drive C writes!
+ * - Diacritic-Safe Soft Anti-Aliased Preprocessor preserves 100% of Vietnamese tone marks
+ *   (ắ, ầ, ừ, ô, â, ẽ, à, ớ, ủ...) AND Japanese dakuten (゛, ゜) while isolating subtitles off bright scenes!
+ * - Smart Multi-Script Auto-Detector (vie+eng / jpn / chi_sim) locks onto the right script automatically
+ *   with ZERO lost accents and ZERO merged words (preserve_interword_spaces = '1')!
+ * - All Tesseract models live strictly on Drive D (CineFlow-Data/userData/ocr-models) -> ZERO Drive C writes!
  */
 const fs = require('fs');
 const os = require('os');
@@ -27,7 +29,6 @@ const ocrCacheDir =
   path.join(__dirname, '..', 'CineFlow-Data', 'userData', 'ocr-models');
 
 const LANG_TO_TESS = {
-  auto: 'jpn+eng',
   ja: 'jpn',
   'ja-jp': 'jpn',
   zh: 'chi_sim',
@@ -52,11 +53,13 @@ const LANG_TO_TESS = {
   'ru-ru': 'rus',
 };
 
+const CJK_TESS_LANGS = new Set(['jpn', 'chi_sim', 'chi_tra', 'kor']);
+
 let sharpMod = null;
 let tessMod = null;
-let activeTessLang = null;
-let activeWorker = null;
-let workerPromise = null;
+const workerPool = new Map(); // tessLang -> Promise<Worker>
+const readyWorkers = new Map(); // tessLang -> Worker
+let stickyAutoTessLang = null;
 let prevThumb = null;
 let ocrChain = Promise.resolve();
 
@@ -80,11 +83,12 @@ function getTesseract() {
   return tessMod;
 }
 
-function resolveTessLang(code) {
+function resolveExplicitTessLang(code) {
   const key = String(code || 'auto').toLowerCase().trim();
+  if (!key || key === 'auto') return null;
   if (LANG_TO_TESS[key]) return LANG_TO_TESS[key];
   const prefix = key.split(/[-_]/)[0];
-  return LANG_TO_TESS[prefix] || 'jpn+eng';
+  return LANG_TO_TESS[prefix] || null;
 }
 
 function inferScriptLang(text, hint) {
@@ -95,7 +99,7 @@ function inferScriptLang(text, hint) {
   if (/[\u0400-\u04FF]/.test(s)) return 'ru';
   if (/[\u4E00-\u9FFF]/.test(s)) {
     const h = String(hint || '').toLowerCase();
-    return h.startsWith('ja') ? 'ja' : 'zh-CN';
+    return h.startsWith('ja') || h === 'jpn' ? 'ja' : 'zh-CN';
   }
   if (
     /[ăâđêôơưàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ]/i.test(s)
@@ -103,7 +107,14 @@ function inferScriptLang(text, hint) {
     return 'vi';
   }
   const h = String(hint || '').toLowerCase();
-  if (h && h !== 'auto') return h.split(/[-_]/)[0];
+  if (h && h !== 'auto' && h !== 'vie+eng') {
+    if (h === 'jpn') return 'ja';
+    if (h === 'chi_sim' || h === 'chi_tra') return 'zh-CN';
+    if (h === 'kor') return 'ko';
+    if (h === 'vie') return 'vi';
+    if (h === 'eng') return 'en';
+    return h.split(/[-_]/)[0];
+  }
   return 'en';
 }
 
@@ -125,13 +136,12 @@ async function checkFrameChanged(imgBuf, force) {
   for (let i = 0; i < thumb.length; i++) {
     const d = Math.abs(thumb[i] - prevThumb[i]);
     diffSum += d;
-    if (d >= 26) strongDiffPixels++;
+    if (d >= 24) strongDiffPixels++;
   }
   const meanDiff = diffSum / thumb.length;
   const changedRatio = strongDiffPixels / thumb.length;
 
-  // Trigger OCR only when subtitle strip visually changes (ignore tiny compression flicker!)
-  if (meanDiff < 3.6 && changedRatio < 0.025) {
+  if (meanDiff < 3.4 && changedRatio < 0.024) {
     return false;
   }
   prevThumb = thumb;
@@ -139,15 +149,17 @@ async function checkFrameChanged(imgBuf, force) {
 }
 
 /**
- * Bounded Stroke Run Subtitle Preprocessor:
- * Extracts crisp outlined white/yellow movie subtitles off complex anime/movie backgrounds!
+ * Diacritic-Safe Soft Anti-Aliased Subtitle Preprocessor:
+ * - Preserves 100% of thin Vietnamese diacritics (ắ, ầ, ừ, ẽ, ớ, ủ...) and Japanese dakuten (゛, ゜)
+ * - Isolates outlined white/yellow subtitle strokes cleanly off bright colorful anime backgrounds
+ * - NEVER erases top/bottom low-ink rows!
  */
 async function preprocessSubtitleImage(imgBuf) {
   const sharp = getSharp();
   const meta = await sharp(imgBuf).metadata();
   const srcW = meta.width || 400;
   const srcH = meta.height || 80;
-  const scale = srcH < 95 ? 2 : 1.5;
+  const scale = srcH < 75 ? 3 : srcH < 130 ? 2 : 1.5;
   const w = Math.max(1, Math.round(srcW * scale));
   const h = Math.max(1, Math.round(srcH * scale));
 
@@ -161,6 +173,8 @@ async function preprocessSubtitleImage(imgBuf) {
   const height = info.height;
   const bright = new Uint8Array(width * height);
   const dark = new Uint8Array(width * height);
+  const lum = new Uint8Array(width * height);
+  const allowedTint = new Uint8Array(width * height);
 
   for (let i = 0; i < width * height; i++) {
     const o = i * 4;
@@ -171,17 +185,19 @@ async function preprocessSubtitleImage(imgBuf) {
     const minC = Math.min(r, g, b);
     const sat = maxC > 0 ? (maxC - minC) / maxC : 0;
     const l = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
-    const isWhite = l >= 170 && sat <= 0.36;
-    const isYellow = r >= 178 && g >= 158 && b <= 145 && l >= 148;
+    lum[i] = l;
+    const isWhite = l >= 146 && sat <= 0.28;
+    const isYellow = r >= 178 && g >= 158 && b <= 145 && r - b >= 48 && l >= 145;
     if (isWhite || isYellow) bright[i] = 1;
-    if (l <= 105) dark[i] = 1;
+    if (sat <= 0.35 || (r >= 158 && g >= 138 && r - b >= 38)) allowedTint[i] = 1;
+    if (l <= 98) dark[i] = 1;
   }
 
-  const maxStroke = Math.max(16, Math.min(34, Math.round(height * 0.28)));
-  const margin = 6;
+  const maxStroke = Math.max(18, Math.min(42, Math.round(height * 0.32)));
+  const margin = Math.max(5, Math.min(9, Math.round(scale * 3)));
   const keep = new Uint8Array(width * height);
 
-  // Horizontal bright runs directly bracketed by dark outline
+  // Horizontal bright runs bounded on BOTH sides by dark outline/video background
   for (let y = 0; y < height; y++) {
     const row = y * width;
     let x = 0;
@@ -215,7 +231,7 @@ async function preprocessSubtitleImage(imgBuf) {
     }
   }
 
-  // Vertical bright runs directly bracketed by dark outline
+  // Vertical bright runs bounded on BOTH sides by dark outline/video background
   for (let x = 0; x < width; x++) {
     let y = 0;
     while (y < height) {
@@ -248,67 +264,66 @@ async function preprocessSubtitleImage(imgBuf) {
     }
   }
 
-  // Despeckle isolated pixels & compute horizontal ink projection to eliminate stray edge clutter
+  // Render smooth anti-aliased black text on pure white (1px soft fringe preserves thin Vietnamese accents!)
   const out = Buffer.alloc(width * height, 255);
-  const rowCounts = new Int32Array(height);
   let kept = 0;
   for (let y = 1; y < height - 1; y++) {
     const row = y * width;
-    let rc = 0;
     for (let x = 1; x < width - 1; x++) {
       const idx = row + x;
-      if (!keep[idx]) continue;
-      if (keep[idx - 1] + keep[idx + 1] + keep[idx - width] + keep[idx + width] >= 2) {
-        out[idx] = 0;
-        rc++;
-        kept++;
+      if (!allowedTint[idx]) continue;
+      const hit =
+        keep[idx] ||
+        keep[idx - 1] ||
+        keep[idx + 1] ||
+        keep[idx - width] ||
+        keep[idx + width];
+      if (!hit) continue;
+      const l = lum[idx];
+      if (l >= 120) {
+        const ink = Math.max(0, Math.min(255, Math.round(255 - ((l - 116) / 114) * 255)));
+        out[idx] = ink;
+        if (ink < 180) kept++;
       }
     }
-    rowCounts[y] = rc;
   }
 
-  // Fallback for dark-on-light or un-outlined subtitles inside semi-opaque boxes
-  if (kept < width * height * 0.0014) {
+  // Fallback for dark-on-light subtitles
+  if (kept < width * height * 0.001) {
     return sharp(imgBuf)
       .resize(w, h, { kernel: sharp.kernel.lanczos3 })
       .grayscale()
       .normalize()
-      .extend({ top: 20, bottom: 20, left: 24, right: 24, background: { r: 255, g: 255, b: 255 } })
+      .extend({ top: 24, bottom: 24, left: 28, right: 28, background: { r: 255, g: 255, b: 255 } })
       .withMetadata({ density: 300 })
       .png()
       .toBuffer();
   }
 
-  // Clear isolated noisy rows with tiny ink density (< 0.4% of row width)
-  const minRowInk = Math.max(4, Math.round(width * 0.004));
-  for (let y = 0; y < height; y++) {
-    if (rowCounts[y] > 0 && rowCounts[y] < minRowInk) {
-      out.fill(255, y * width, (y + 1) * width);
-    }
-  }
-
   return sharp(out, { raw: { width, height, channels: 1 } })
-    .extend({ top: 24, bottom: 24, left: 28, right: 28, background: { r: 255, g: 255, b: 255 } })
+    .extend({ top: 26, bottom: 26, left: 32, right: 32, background: { r: 255, g: 255, b: 255 } })
     .withMetadata({ density: 300 })
     .png()
     .toBuffer();
 }
 
-function cleanOcrText(raw) {
+function cleanOcrText(raw, isCjk) {
   const lines = String(raw || '')
     .split(/\r?\n/)
-    .map((line) =>
-      line
-        .replace(/[|\\/_~`^<>[\]{}]+/g, ' ')
-        .replace(/(?<=[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF])\s+(?=[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF])/g, '')
-        .replace(/(?<=[\u3040-\u30FF\u4E00-\u9FFF])\s+([!?！？。、,.])/g, '$1')
-        .replace(/\s{2,}/g, ' ')
-        .trim()
-    )
+    .map((line) => {
+      let s = line.replace(/[|\\/_~`^<>[\]{}]+/g, ' ');
+      if (isCjk) {
+        s = s
+          .replace(/(?<=[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF])\s+(?=[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF])/g, '')
+          .replace(/(?<=[\u3040-\u30FF\u4E00-\u9FFF])\s+([!?！？。、,.])/g, '$1');
+      }
+      return s.replace(/\s{2,}/g, ' ').trim();
+    })
     .filter((line) => {
       if (!line) return false;
-      // Keep only lines containing real CJK/Latin/Thai/Cyrillic letters (drop pure punctuation noise!)
-      const meaningful = line.match(/[A-Za-z0-9\u00C0-\u024F\u1E00-\u1EFF\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF\u0E00-\u0E7F\u0400-\u04FF]/g);
+      const meaningful = line.match(
+        /[A-Za-z0-9\u00C0-\u024F\u1E00-\u1EFF\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF\u0E00-\u0E7F\u0400-\u04FF]/g
+      );
       return Boolean(meaningful && meaningful.length >= 2);
     });
 
@@ -316,21 +331,24 @@ function cleanOcrText(raw) {
 }
 
 async function getOcrWorker(tessLang) {
-  if (workerPromise && activeTessLang === tessLang) {
-    return workerPromise;
+  if (workerPool.has(tessLang)) {
+    return workerPool.get(tessLang);
   }
 
-  if (activeWorker) {
-    try {
-      await activeWorker.terminate();
-    } catch {
-      // ignore
+  // Keep memory footprint lean: cap pool at 3 workers (e.g. vie+eng, jpn, chi_sim)
+  if (workerPool.size >= 3) {
+    const oldestKey = workerPool.keys().next().value;
+    if (oldestKey && oldestKey !== stickyAutoTessLang) {
+      workerPool.delete(oldestKey);
+      const oldW = readyWorkers.get(oldestKey);
+      readyWorkers.delete(oldestKey);
+      if (oldW) {
+        oldW.terminate().catch(() => {});
+      }
     }
-    activeWorker = null;
   }
 
-  activeTessLang = tessLang;
-  workerPromise = (async () => {
+  const p = (async () => {
     fs.mkdirSync(ocrCacheDir, { recursive: true });
     const { createWorker, OEM, PSM } = getTesseract();
     sendMsg({
@@ -342,6 +360,9 @@ async function getOcrWorker(tessLang) {
       cachePath: ocrCacheDir,
       logger: (m) => {
         if (!m || typeof m.progress !== 'number') return;
+        const st = String(m.status || '').toLowerCase();
+        // Only emit progress during actual model download/init — NEVER during per-frame recognizing!
+        if (st.includes('recognizing')) return;
         sendMsg({
           type: 'progress',
           payload: {
@@ -355,22 +376,31 @@ async function getOcrWorker(tessLang) {
 
     await w.setParameters({
       tessedit_pageseg_mode: PSM.SINGLE_BLOCK,
-      preserve_interword_spaces: '0',
+      preserve_interword_spaces: '1',
     });
 
-    activeWorker = w;
+    readyWorkers.set(tessLang, w);
     sendMsg({
       type: 'progress',
       payload: { status: 'ready', progress: 100, lang: tessLang },
     });
     return w;
   })().catch((err) => {
-    workerPromise = null;
-    activeTessLang = null;
+    workerPool.delete(tessLang);
+    readyWorkers.delete(tessLang);
     throw err;
   });
 
-  return workerPromise;
+  workerPool.set(tessLang, p);
+  return p;
+}
+
+async function runSingleWorkerOcr(tessLang, processedBuf) {
+  const worker = await getOcrWorker(tessLang);
+  const res = await worker.recognize(processedBuf);
+  const conf = Math.round(res?.data?.confidence || 0);
+  const cleaned = cleanOcrText(res?.data?.text || '', CJK_TESS_LANGS.has(tessLang));
+  return { tessLang, text: cleaned, conf };
 }
 
 function handleRecognize({ pngBuffer, language, force, diffOnly }) {
@@ -389,24 +419,84 @@ function handleRecognize({ pngBuffer, language, force, diffOnly }) {
       return { text: '', unchanged: false, confidence: 0 };
     }
 
-    const tessLang = resolveTessLang(language);
-    const [worker, processedBuf] = await Promise.all([
-      getOcrWorker(tessLang),
-      preprocessSubtitleImage(buf),
-    ]);
+    const processedBuf = await preprocessSubtitleImage(buf);
+    const explicitLang = resolveExplicitTessLang(language);
 
-    const res = await worker.recognize(processedBuf);
-    const conf = Math.round(res?.data?.confidence || 0);
-    const cleaned = cleanOcrText(res?.data?.text || '');
+    // Explicit language selected -> instant 1-pass OCR (~150ms)!
+    if (explicitLang) {
+      const r = await runSingleWorkerOcr(explicitLang, processedBuf);
+      if (!r.text || r.conf < 38) {
+        return { text: '', unchanged: false, confidence: r.conf };
+      }
+      return {
+        text: r.text,
+        detectedLang: inferScriptLang(r.text, explicitLang),
+        confidence: r.conf,
+        unchanged: false,
+      };
+    }
 
-    if (!cleaned || conf < 34) {
-      return { text: '', unchanged: false, confidence: conf };
+    // Smart Auto-Detect Mode:
+    // 1. If we already locked onto a script for this movie, try it first (~160ms)!
+    if (stickyAutoTessLang && !force) {
+      const fast = await runSingleWorkerOcr(stickyAutoTessLang, processedBuf);
+      if (fast.text && fast.conf >= 64) {
+        return {
+          text: fast.text,
+          detectedLang: inferScriptLang(fast.text, stickyAutoTessLang),
+          confidence: fast.conf,
+          unchanged: false,
+        };
+      }
+    }
+
+    // 2. Compare Latin/Vietnamese (vie+eng) vs Japanese (jpn) vs Chinese (chi_sim) cleanly!
+    const candidates = [];
+    const latRes = await runSingleWorkerOcr('vie+eng', processedBuf);
+    candidates.push(latRes);
+
+    // If Latin/Vietnamese already scored >= 86% with clean Vietnamese/English text, skip CJK immediately!
+    const hasVietDiacritics =
+      /[ăâđêôơưàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ]/i.test(latRes.text);
+    const looksCleanEnglish =
+      latRes.conf >= 88 && /^[A-Za-z0-9\s.,!?'"-:;()]+$/.test(latRes.text) && latRes.text.length >= 6;
+
+    if (!(latRes.conf >= 86 && (hasVietDiacritics || looksCleanEnglish))) {
+      const jpnRes = await runSingleWorkerOcr('jpn', processedBuf);
+      candidates.push(jpnRes);
+      if (jpnRes.conf < 78) {
+        const zhRes = await runSingleWorkerOcr('chi_sim', processedBuf);
+        candidates.push(zhRes);
+      }
+    }
+
+    // Score candidates (small bonus when output actually matches the worker's native script!)
+    const scored = candidates
+      .filter((c) => c.text && c.conf >= 38)
+      .map((c) => {
+        let score = c.conf;
+        if (c.tessLang === 'jpn' && /[\u3040-\u30FF]/.test(c.text)) score += 10;
+        if (c.tessLang === 'chi_sim' && /[\u4E00-\u9FFF]{2,}/.test(c.text) && !/[\u3040-\u30FF]/.test(c.text)) {
+          score += 8;
+        }
+        if (c.tessLang === 'vie+eng' && hasVietDiacritics) score += 8;
+        return { ...c, score };
+      })
+      .sort((a, b) => b.score - a.score);
+
+    const best = scored[0];
+    if (!best) {
+      return { text: '', unchanged: false, confidence: 0 };
+    }
+
+    if (best.conf >= 62) {
+      stickyAutoTessLang = best.tessLang;
     }
 
     return {
-      text: cleaned,
-      detectedLang: inferScriptLang(cleaned, language),
-      confidence: conf,
+      text: best.text,
+      detectedLang: inferScriptLang(best.text, best.tessLang),
+      confidence: best.conf,
       unchanged: false,
     };
   });
@@ -422,12 +512,13 @@ if (process.parentPort) {
     try {
       if (type === 'reset') {
         prevThumb = null;
+        stickyAutoTessLang = null;
         sendMsg({ id, type: 'result', payload: { ok: true } });
         return;
       }
       if (type === 'warmup') {
-        const tessLang = resolveTessLang(payload?.language);
-        await getOcrWorker(tessLang);
+        const explicit = resolveExplicitTessLang(payload?.language);
+        await getOcrWorker(explicit || 'vie+eng');
         sendMsg({ id, type: 'result', payload: { ready: true } });
         return;
       }

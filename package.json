@@ -1,6 +1,6 @@
 {
   "name": "cineflow-app",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "author": "CineFlow",
   "description": "CineFlow - Ứng dụng chiếu phim, quản lý danh sách, kho ứng dụng và hiển thị/dịch lời thoại nhân vật đa nền tảng (Điện thoại & Máy tính)",
   "main": "electron/main.cjs",
@@ -14,7 +14,7 @@
     "mobile:sync": "npm run build && npx cap sync",
     "mobile:add-android": "npx cap add android",
     "mobile:android": "npm run build && npx cap sync android && npx cap open android",
-    "mobile:apk": "npm run build && npx cap sync android && powershell -NoProfile -Command \"$env:JAVA_HOME='C:\\Program Files (x86)\\Android\\openjdk\\jdk-17.0.14'; $env:ANDROID_HOME='C:\\Program Files (x86)\\Android\\android-sdk'; $env:TEMP='D:\\PrivateApp\\Movie\\.cache\\tmp'; $env:TMP='D:\\PrivateApp\\Movie\\.cache\\tmp'; Set-Location android; .\\gradlew.bat assembleDebug --no-daemon; Copy-Item -Force app\\build\\outputs\\apk\\debug\\app-debug.apk ..\\release\\CineFlow-Mobile-1.0.7.apk\""
+    "mobile:apk": "npm run build && npx cap sync android && powershell -NoProfile -Command \"$env:JAVA_HOME='C:\\Program Files (x86)\\Android\\openjdk\\jdk-17.0.14'; $env:ANDROID_HOME='C:\\Program Files (x86)\\Android\\android-sdk'; $env:TEMP='D:\\PrivateApp\\Movie\\.cache\\tmp'; $env:TMP='D:\\PrivateApp\\Movie\\.cache\\tmp'; Set-Location android; .\\gradlew.bat assembleDebug --no-daemon; Copy-Item -Force app\\build\\outputs\\apk\\debug\\app-debug.apk ..\\release\\CineFlow-Mobile-1.0.8.apk\""
   },
   "dependencies": {
     "@capacitor/core": "^6.2.0",

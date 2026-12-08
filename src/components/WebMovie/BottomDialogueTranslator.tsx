@@ -699,12 +699,28 @@ export const BottomDialogueTranslator: React.FC<BottomDialogueTranslatorProps> =
             )}
             <span>
               Đang quét chữ trong khung xanh trên video
-              {screenOcr.ocrProgress && screenOcr.ocrProgress.status !== 'ready'
+              {screenOcr.ocrProgress &&
+              screenOcr.ocrProgress.status !== 'ready' &&
+              screenOcr.ocrProgress.progress < 100
                 ? ` • Tải gói chữ (${screenOcr.ocrProgress.progress}%)`
                 : ''}
             </span>
           </span>
           <div className="flex items-center gap-1 flex-wrap">
+            <select
+              value={settings.liveCaptionLang}
+              onChange={(e) => onUpdateSettings({ liveCaptionLang: e.target.value })}
+              className="px-1.5 py-0.5 rounded bg-slate-950/90 border border-cyan-400/40 text-[10px] font-bold text-cyan-100 focus:outline-none"
+              title="Chọn đúng ngôn ngữ chữ đang hiện trên màn hình phim để quét chuẩn & nhanh nhất"
+            >
+              <option value="auto" className="bg-slate-950">✨ Tự động (Việt/Anh/Nhật/Trung)</option>
+              <option value="ja-JP" className="bg-slate-950">🇯🇵 Chữ Nhật</option>
+              <option value="zh-CN" className="bg-slate-950">🇨🇳 Chữ Trung</option>
+              <option value="ko-KR" className="bg-slate-950">🇰🇷 Chữ Hàn</option>
+              <option value="en-US" className="bg-slate-950">🇺🇸 Chữ Anh</option>
+              <option value="vi-VN" className="bg-slate-950">🇻🇳 Tiếng Việt</option>
+              <option value="th-TH" className="bg-slate-950">🇹🇭 Chữ Thái</option>
+            </select>
             <button
               type="button"
               onClick={() => screenOcr.nudgeBox(-0.06, 0)}

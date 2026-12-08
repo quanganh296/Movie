@@ -326,6 +326,23 @@ export function useVideoScreenOcr({
         setDetectedLang(resolvedLang);
       }
 
+      // If scanned subtitle is already in the target language (e.g. Vietsub -> Vietnamese),
+      // display it crisply as-is without unnecessary re-translation!
+      const targetPrefix = (settingsRef.current.targetLang || 'vi').split('-')[0].toLowerCase();
+      const sourcePrefix = (resolvedLang || '').split('-')[0].toLowerCase();
+      if (sourcePrefix && sourcePrefix !== 'auto' && sourcePrefix === targetPrefix) {
+        onLineCapturedRef.current({
+          id,
+          startTime: capturedTime,
+          endTime: capturedTime + 4,
+          originalText: cleaned,
+          translatedText: cleaned,
+          isLive: true,
+          source: 'screen-ocr',
+        });
+        return;
+      }
+
       if (preTranslated?.translatedText) {
         onLineCapturedRef.current({
           id,
@@ -536,6 +553,12 @@ export function useVideoScreenOcr({
       }
     };
   }, [hasAndroidOcr]);
+
+  // Reset OCR language lock cleanly when user switches source language dropdown
+  useEffect(() => {
+    window.electronAPI?.resetOcrState?.().catch(() => {});
+    window.AndroidScreenOcr?.reset?.();
+  }, [settings.liveCaptionLang]);
 
   return {
     isSupported,
