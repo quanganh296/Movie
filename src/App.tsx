@@ -87,7 +87,7 @@ export const App: React.FC = () => {
         }`}
       >
         {/* Keep WebMovieWorkspace mounted so switching to Settings/Playlists preserves the playing web movie & translated dialogue history */}
-        <div className={isWebMovieTab ? 'h-full' : 'hidden'}>
+        <div className={isWebMovieTab ? 'h-full cf-view-enter' : 'hidden'}>
           <WebMovieWorkspace
             sites={state.apps}
             selectedSiteId={state.openedAppId}
@@ -114,75 +114,83 @@ export const App: React.FC = () => {
         </div>
 
         {state.activeTab === 'home' && (
-          <HomeView
-            movies={state.movies}
-            playlists={state.playlists}
-            apps={state.apps}
-            activeMovie={state.activeMovie}
-            onPlayMovie={state.playMovie}
-            onToggleFavorite={state.toggleFavoriteMovie}
-            onOpenApp={state.openExternalApp}
-            onNavigate={state.setActiveTab}
-            onOpenAddMovie={() => openAddMovie()}
-            onOpenAddApp={openAddApp}
-          />
+          <div key="tab-home" className="cf-view-enter">
+            <HomeView
+              movies={state.movies}
+              playlists={state.playlists}
+              apps={state.apps}
+              activeMovie={state.activeMovie}
+              onPlayMovie={state.playMovie}
+              onToggleFavorite={state.toggleFavoriteMovie}
+              onOpenApp={state.openExternalApp}
+              onNavigate={state.setActiveTab}
+              onOpenAddMovie={() => openAddMovie()}
+              onOpenAddApp={openAddApp}
+            />
+          </div>
         )}
 
         {state.activeTab === 'player' && (
-          <CinemaPlayerView
-            movie={state.activeMovie}
-            movies={state.movies}
-            activePlaylist={state.activePlaylist}
-            settings={state.settings}
-            onSelectMovie={(movieId) => state.setActiveMovieId(movieId)}
-            onToggleFavorite={state.toggleFavoriteMovie}
-            onUpdateProgress={state.updateMovieProgress}
-            onRelinkLocalVideo={(movieId, file) => {
-              const objUrl = URL.createObjectURL(file);
-              state.updateMovie(movieId, (prev) => ({
-                ...prev,
-                sourceUrl: objUrl,
-                sourceType: 'local',
-              }));
-            }}
-            onImportDialogues={state.setMovieDialogues}
-            onAddDialogue={state.appendDialogueLine}
-            onUpdateDialogue={state.updateDialogueLine}
-            onApplyBatchTranslation={state.applyTranslationsBatch}
-            onDeleteDialogue={state.deleteDialogueLine}
-            onUpsertCharacter={state.upsertCharacterProfile}
-            onUpdateSettings={state.updateSettings}
-            onOpenAddMovie={() => openAddMovie()}
-          />
+          <div key="tab-player" className="cf-view-enter">
+            <CinemaPlayerView
+              movie={state.activeMovie}
+              movies={state.movies}
+              activePlaylist={state.activePlaylist}
+              settings={state.settings}
+              onSelectMovie={(movieId) => state.setActiveMovieId(movieId)}
+              onToggleFavorite={state.toggleFavoriteMovie}
+              onUpdateProgress={state.updateMovieProgress}
+              onRelinkLocalVideo={(movieId, file) => {
+                const objUrl = URL.createObjectURL(file);
+                state.updateMovie(movieId, (prev) => ({
+                  ...prev,
+                  sourceUrl: objUrl,
+                  sourceType: 'local',
+                }));
+              }}
+              onImportDialogues={state.setMovieDialogues}
+              onAddDialogue={state.appendDialogueLine}
+              onUpdateDialogue={state.updateDialogueLine}
+              onApplyBatchTranslation={state.applyTranslationsBatch}
+              onDeleteDialogue={state.deleteDialogueLine}
+              onUpsertCharacter={state.upsertCharacterProfile}
+              onUpdateSettings={state.updateSettings}
+              onOpenAddMovie={() => openAddMovie()}
+            />
+          </div>
         )}
 
         {state.activeTab === 'playlists' && (
-          <PlaylistsView
-            movies={state.movies}
-            playlists={state.playlists}
-            onPlayMovie={state.playMovie}
-            onCreatePlaylist={state.createPlaylist}
-            onDeletePlaylist={state.deletePlaylist}
-            onToggleMovieInPlaylist={state.toggleMovieInPlaylist}
-            onMoveMovieInPlaylist={state.moveMovieInPlaylist}
-            onDeleteMovie={state.deleteMovie}
-            onToggleFavorite={state.toggleFavoriteMovie}
-            onOpenAddMovie={openAddMovie}
-          />
+          <div key="tab-playlists" className="cf-view-enter">
+            <PlaylistsView
+              movies={state.movies}
+              playlists={state.playlists}
+              onPlayMovie={state.playMovie}
+              onCreatePlaylist={state.createPlaylist}
+              onDeletePlaylist={state.deletePlaylist}
+              onToggleMovieInPlaylist={state.toggleMovieInPlaylist}
+              onMoveMovieInPlaylist={state.moveMovieInPlaylist}
+              onDeleteMovie={state.deleteMovie}
+              onToggleFavorite={state.toggleFavoriteMovie}
+              onOpenAddMovie={openAddMovie}
+            />
+          </div>
         )}
 
         {state.activeTab === 'settings' && (
-          <SettingsView
-            settings={state.settings}
-            movies={state.movies}
-            playlists={state.playlists}
-            apps={state.apps}
-            canInstallPwa={Boolean(deferredInstallPrompt)}
-            onInstallPwa={handleInstallPwa}
-            onUpdateSettings={state.updateSettings}
-            onImportSnapshot={state.importSnapshot}
-            onResetAll={state.resetAll}
-          />
+          <div key="tab-settings" className="cf-view-enter">
+            <SettingsView
+              settings={state.settings}
+              movies={state.movies}
+              playlists={state.playlists}
+              apps={state.apps}
+              canInstallPwa={Boolean(deferredInstallPrompt)}
+              onInstallPwa={handleInstallPwa}
+              onUpdateSettings={state.updateSettings}
+              onImportSnapshot={state.importSnapshot}
+              onResetAll={state.resetAll}
+            />
+          </div>
         )}
       </main>
 

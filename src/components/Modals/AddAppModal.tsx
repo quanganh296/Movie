@@ -81,8 +81,8 @@ export const AddAppModal: React.FC<AddAppModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-      <div className="w-full max-w-lg rounded-3xl bg-[#0e1320] border border-white/12 shadow-2xl overflow-hidden max-h-[92vh] flex flex-col">
+    <div className="cf-modal-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+      <div className="cf-modal-pop w-full max-w-lg rounded-3xl bg-[#0e1320] border border-white/12 shadow-2xl overflow-hidden max-h-[92vh] flex flex-col">
         <div className="flex items-center justify-between px-5 py-4 border-b border-white/10 bg-[#121828]">
           <div className="flex items-center gap-2.5">
             <div className="w-9 h-9 rounded-xl bg-violet-500/20 text-violet-400 flex items-center justify-center">

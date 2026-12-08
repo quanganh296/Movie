@@ -18,9 +18,12 @@ const { ipcRenderer } = require('electron');
   window.__cineflowBridgeLoaded = true;
 
   let cinemaFocusEnabled = false;
+  let hardsubMaskEnabled = false;
   let lastCaptionKey = '';
   let lastCaptionSentAt = 0;
   let lastVideoReportAt = 0;
+  let lastReportedSec = -1;
+  let lastReportedPlaying = null;
   let activeVideoEl = null;
   let focusedTargetEl = null;
   let hiddenSiblings = [];
@@ -29,6 +32,7 @@ const { ipcRenderer } = require('electron');
   let hookedVideos = new WeakSet();
 
   const FOCUS_STYLE_ID = '__cineflow_cinema_focus_css__';
+  const MASK_OVERLAY_ID = '__cineflow_hardsub_mask__';
   const FOCUS_ATTR = 'data-cineflow-focused';
   const ANCESTOR_ATTR = 'data-cineflow-ancestor';
 
@@ -404,9 +408,63 @@ const { ipcRenderer } = require('electron');
     return true;
   }
 
+  function removeHardsubMask() {
+    hardsubMaskEnabled = false;
+    const existing = document.getElementById(MASK_OVERLAY_ID);
+    if (existing) existing.remove();
+    safeSend('cineflow:hardsub-mask-changed', { enabled: false });
+  }
+
+  function applyHardsubMask() {
+    removeHardsubMask();
+    const target = findFocusContainer();
+    if (!target) {
+      safeSend('cineflow:hardsub-mask-changed', { enabled: false });
+      return;
+    }
+
+    hardsubMaskEnabled = true;
+    const mask = document.createElement('div');
+    mask.id = MASK_OVERLAY_ID;
+    mask.style.cssText =
+      'position:fixed;pointer-events:none;z-index:2147483646;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);background:linear-gradient(to top, rgba(6,8,15,0.92), rgba(6,8,15,0.72) 65%, rgba(6,8,15,0));border-radius:8px;transition:opacity 0.25s ease;';
+
+    const syncMaskRect = () => {
+      if (!hardsubMaskEnabled) return;
+      const el = findFocusContainer();
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      if (r.width < 120 || r.height < 90) {
+        mask.style.opacity = '0';
+        return;
+      }
+      // Cover the bottom subtitle strip (leaving bottom 6% clear for player scrub bar/controls!)
+      const maskHeight = Math.max(36, Math.round(r.height * 0.14));
+      const bottomOffset = Math.round(r.height * 0.065);
+      mask.style.opacity = '1';
+      mask.style.left = `${Math.round(r.left + r.width * 0.08)}px`;
+      mask.style.width = `${Math.round(r.width * 0.84)}px`;
+      mask.style.top = `${Math.round(r.bottom - bottomOffset - maskHeight)}px`;
+      mask.style.height = `${maskHeight}px`;
+    };
+
+    (document.body || document.documentElement).appendChild(mask);
+    syncMaskRect();
+
+    const timer = window.setInterval(() => {
+      if (!hardsubMaskEnabled || !document.getElementById(MASK_OVERLAY_ID)) {
+        window.clearInterval(timer);
+        return;
+      }
+      syncMaskRect();
+    }, 600);
+
+    safeSend('cineflow:hardsub-mask-changed', { enabled: true });
+  }
+
   function reportVideoState(force = false) {
     const now = Date.now();
-    if (!force && now - lastVideoReportAt < 350) return;
+    if (!force && now - lastVideoReportAt < 850) return;
     lastVideoReportAt = now;
 
     const video = findBestVideo();
@@ -417,6 +475,15 @@ const { ipcRenderer } = require('electron');
 
     const videoIframe = !video ? findBestVideoIframe() : null;
     const isPlaying = Boolean(video && !video.paused && !video.ended && video.readyState >= 2);
+    const curSec = video && Number.isFinite(video.currentTime) ? Math.floor(video.currentTime) : 0;
+
+    // Skip redundant IPC messages when playback state & integer second haven't changed (saves React re-renders!)
+    if (!force && curSec === lastReportedSec && isPlaying === lastReportedPlaying) {
+      return;
+    }
+    lastReportedSec = curSec;
+    lastReportedPlaying = isPlaying;
+
     const hasSignificantVideo = Boolean(
       (video &&
         (isPlaying ||
@@ -438,6 +505,7 @@ const { ipcRenderer } = require('electron');
       url: window.location.href,
       trackCount,
       cinemaFocusEnabled,
+      hardsubMaskEnabled,
     });
   }
 
@@ -448,6 +516,15 @@ const { ipcRenderer } = require('electron');
       applyCinemaFocus();
     } else {
       removeCinemaFocus();
+    }
+  });
+
+  ipcRenderer.on('cineflow:toggle-hardsub-mask', (_ev, desired) => {
+    const shouldEnable = typeof desired === 'boolean' ? desired : !hardsubMaskEnabled;
+    if (shouldEnable) {
+      applyHardsubMask();
+    } else {
+      removeHardsubMask();
     }
   });
 

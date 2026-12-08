@@ -36,7 +36,7 @@ function guessSiteNameFromUrl(rawUrl: string): string {
   }
 }
 
-export const SiteListPanel: React.FC<SiteListPanelProps> = ({
+export const SiteListPanel: React.FC<SiteListPanelProps> = React.memo(({
   sites,
   activeSiteId,
   onSelectSite,
@@ -116,7 +116,7 @@ export const SiteListPanel: React.FC<SiteListPanelProps> = ({
       {showQuickForm && (
         <form
           onSubmit={handleQuickAdd}
-          className="p-3 border-b border-amber-500/25 bg-amber-500/[0.06] space-y-2"
+          className="cf-slide-down p-3 border-b border-amber-500/25 bg-amber-500/[0.06] space-y-2"
         >
           <input
             type="text"
@@ -290,4 +290,4 @@ export const SiteListPanel: React.FC<SiteListPanelProps> = ({
       </div>
     </div>
   );
-};
+});

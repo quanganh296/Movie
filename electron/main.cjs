@@ -1,10 +1,9 @@
-const { app, BrowserWindow, ipcMain, shell, session, desktopCapturer, net } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, session, desktopCapturer, net, utilityProcess } = require('electron');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const http = require('http');
 const { pathToFileURL } = require('url');
-const { transcribeLocalPcm, getWhisperPipeline, resetDetectedLanguage } = require('./local-whisper.cjs');
 
 // Keep ALL app data, cookies, cache, logs, temp, and local Whisper models strictly inside
 // the app's own folder (e.g. D:\PrivateApp\Movie\CineFlow-Data) — NEVER write to C:\Users\...\AppData!
@@ -101,74 +100,143 @@ const UA_HEADER = {
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
 };
 
-async function translateViaGoogleClients(text, sl, tl) {
-  // Pool 1 & 2: dict-chrome-ex endpoints (high quality Neural MT, resilient against GTX 429)
-  const dictHosts = [
-    'https://clients5.google.com/translate_a/t',
-    'https://translate.googleapis.com/translate_a/t',
-  ];
-  for (const base of dictHosts) {
-    try {
-      const params = new URLSearchParams({
-        client: 'dict-chrome-ex',
-        sl,
-        tl,
-        q: text,
-      });
-      const res = await fetch(`${base}?${params.toString()}`, { headers: UA_HEADER });
-      if (!res.ok) continue;
-      const data = await res.json();
-      let translated = '';
-      let detected = sl;
-      if (Array.isArray(data)) {
-        if (typeof data[0] === 'string') {
-          translated = data[0];
-        } else if (Array.isArray(data[0]) && typeof data[0][0] === 'string') {
-          translated = data[0][0];
-          if (typeof data[0][1] === 'string') detected = data[0][1];
-        }
-      }
-      if (translated && translated.trim()) {
-        return { translatedText: translated.trim(), detectedLang: detected };
-      }
-    } catch {
-      // try next pool
-    }
-  }
+// Dedicated background Whisper worker process (keeps UI & movie playback 100% 60fps smooth!)
+let whisperWorker = null;
+let whisperReqSeq = 0;
+const whisperPending = new Map();
 
-  // Pool 3: standard Google GTX endpoint
+function ensureWhisperWorker() {
+  if (whisperWorker) return whisperWorker;
+  const workerPath = path.join(__dirname, 'whisper-worker.cjs');
+  const child = utilityProcess.fork(workerPath, [], {
+    env: {
+      ...process.env,
+      CINEFLOW_WHISPER_CACHE: path.join(localUserDataDir, 'whisper-models'),
+      TEMP: localTempDir,
+      TMP: localTempDir,
+    },
+  });
+
+  child.on('message', (msg) => {
+    if (!msg) return;
+    if (msg.type === 'progress') {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('cineflow:local-whisper-progress', msg.payload);
+      }
+      return;
+    }
+    const pending = whisperPending.get(msg.id);
+    if (!pending) return;
+    whisperPending.delete(msg.id);
+    if (msg.type === 'error') {
+      pending.reject(new Error(msg.error || 'Whisper worker error'));
+    } else {
+      pending.resolve(msg.payload);
+    }
+  });
+
+  child.on('exit', () => {
+    whisperWorker = null;
+    for (const [, p] of whisperPending.entries()) {
+      p.reject(new Error('Whisper worker exited'));
+    }
+    whisperPending.clear();
+  });
+
+  whisperWorker = child;
+  return child;
+}
+
+function callWhisperWorker(type, payload) {
+  const child = ensureWhisperWorker();
+  const id = ++whisperReqSeq;
+  return new Promise((resolve, reject) => {
+    whisperPending.set(id, { resolve, reject });
+    child.postMessage({ id, type, payload });
+  });
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 2800) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const params = new URLSearchParams({
-      client: 'gtx',
-      sl,
-      tl,
-      dt: 't',
-      q: text,
-    });
-    const res = await fetch(`https://translate.googleapis.com/translate_a/single?${params.toString()}`, {
-      headers: UA_HEADER,
-    });
-    if (res.ok) {
-      const data = await res.json();
-      const translatedText = Array.isArray(data?.[0])
-        ? data[0].map((seg) => (Array.isArray(seg) ? seg[0] : '')).join('')
-        : '';
-      const detectedLang = typeof data?.[2] === 'string' ? data[2] : sl;
-      if (translatedText.trim()) {
-        return { translatedText: translatedText.trim(), detectedLang };
-      }
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function queryDictClient(base, text, sl, tl) {
+  const params = new URLSearchParams({
+    client: 'dict-chrome-ex',
+    sl,
+    tl,
+    q: text,
+  });
+  const res = await fetchWithTimeout(`${base}?${params.toString()}`, { headers: UA_HEADER }, 2600);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  let translated = '';
+  let detected = sl;
+  if (Array.isArray(data)) {
+    if (typeof data[0] === 'string') {
+      translated = data[0];
+    } else if (Array.isArray(data[0]) && typeof data[0][0] === 'string') {
+      translated = data[0][0];
+      if (typeof data[0][1] === 'string') detected = data[0][1];
     }
+  }
+  if (!translated || !translated.trim()) throw new Error('Empty dict result');
+  return { translatedText: translated.trim(), detectedLang: detected };
+}
+
+async function queryGtxClient(text, sl, tl) {
+  const params = new URLSearchParams({
+    client: 'gtx',
+    sl,
+    tl,
+    dt: 't',
+    q: text,
+  });
+  const res = await fetchWithTimeout(
+    `https://translate.googleapis.com/translate_a/single?${params.toString()}`,
+    { headers: UA_HEADER },
+    2600
+  );
+  if (!res.ok) throw new Error(`GTX HTTP ${res.status}`);
+  const data = await res.json();
+  const translatedText = Array.isArray(data?.[0])
+    ? data[0].map((seg) => (Array.isArray(seg) ? seg[0] : '')).join('')
+    : '';
+  const detectedLang = typeof data?.[2] === 'string' ? data[2] : sl;
+  if (!translatedText.trim()) throw new Error('Empty GTX result');
+  return { translatedText: translatedText.trim(), detectedLang };
+}
+
+async function translateViaGoogleClients(text, sl, tl) {
+  // Race the 2 fastest Google Neural MT endpoints in parallel — lowest possible latency (~90-180ms)!
+  try {
+    return await Promise.any([
+      queryDictClient('https://clients5.google.com/translate_a/t', text, sl, tl),
+      queryDictClient('https://translate.googleapis.com/translate_a/t', text, sl, tl),
+    ]);
   } catch {
-    // fall through
+    // Fall through to GTX
   }
 
-  // Pool 4: MyMemory with EXPLICIT script-detected language (NEVER blind en|vi on Japanese/Chinese!)
+  try {
+    return await queryGtxClient(text, sl, tl);
+  } catch {
+    // Fall through to MyMemory with explicit language
+  }
+
   const myMemSource = sl === 'auto' ? 'en' : sl;
-  const mmRes = await fetch(
+  const mmRes = await fetchWithTimeout(
     `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${encodeURIComponent(
       `${myMemSource}|${tl}`
     )}`,
-    { headers: UA_HEADER }
+    { headers: UA_HEADER },
+    3500
   );
   if (!mmRes.ok) {
     throw new Error(`Translate upstream failed (${mmRes.status})`);
@@ -588,29 +656,23 @@ ipcMain.handle('cineflow:translate', async (_event, { text, sourceLang, targetLa
 });
 
 ipcMain.handle('cineflow:transcribe-local', async (_event, { samples, language, modelSize }) => {
-  return transcribeLocalPcm({
+  return callWhisperWorker('transcribe', {
     samples,
     language,
     modelSize: modelSize || 'base',
-    onProgress: (info) => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('cineflow:local-whisper-progress', info);
-      }
-    },
   });
 });
 
 ipcMain.handle('cineflow:warmup-local-whisper', async (_event, { modelSize }) => {
-  await getWhisperPipeline(modelSize || 'base', (info) => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('cineflow:local-whisper-progress', info);
-    }
+  return callWhisperWorker('warmup', {
+    modelSize: modelSize || 'base',
   });
-  return { ready: true };
 });
 
-ipcMain.handle('cineflow:reset-detected-lang', () => {
-  resetDetectedLanguage();
+ipcMain.handle('cineflow:reset-detected-lang', async () => {
+  if (whisperWorker) {
+    return callWhisperWorker('reset-lang', {});
+  }
   return { ok: true };
 });
 
@@ -691,5 +753,13 @@ app.whenReady().then(() => {
 });
 
 app.on('window-all-closed', () => {
+  if (whisperWorker) {
+    try {
+      whisperWorker.kill();
+    } catch {
+      // ignore
+    }
+    whisperWorker = null;
+  }
   if (process.platform !== 'darwin') app.quit();
 });

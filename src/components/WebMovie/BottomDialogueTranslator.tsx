@@ -42,7 +42,7 @@ interface AudioControllerLike {
   hasAiAudioKey: boolean;
   isListening: boolean;
   activeMode: string | null;
-  audioLevel: number;
+  audioLevelRef: React.MutableRefObject<number>;
   isProcessingChunk: boolean;
   modelProgress?: { status: string; file: string; progress: number; modelId: string } | null;
   detectedLang?: string;
@@ -57,6 +57,145 @@ interface AudioControllerLike {
   startBrowserSpeech: () => void;
   stop: () => void;
 }
+
+/**
+ * 60fps GPU-animated 5-bar live equalizer driven via requestAnimationFrame + Ref
+ * Costs ZERO React re-renders while listening to movie audio!
+ */
+const LiveEqualizerBars = React.memo(
+  ({ levelRef }: { levelRef: React.MutableRefObject<number> }) => {
+    const barRefs = useRef<Array<HTMLSpanElement | null>>([]);
+
+    useEffect(() => {
+      let rafId = 0;
+      const weights = [0.55, 0.9, 1.0, 0.85, 0.5];
+      let phase = 0;
+
+      const tick = () => {
+        phase += 0.22;
+        const lvl = Math.max(0.12, Math.min(1, levelRef.current));
+        for (let i = 0; i < 5; i++) {
+          const el = barRefs.current[i];
+          if (!el) continue;
+          const wave = 0.65 + 0.35 * Math.sin(phase + i * 1.1);
+          const scale = Math.max(0.22, Math.min(1, lvl * weights[i] * wave));
+          el.style.transform = `scaleY(${scale.toFixed(2)})`;
+        }
+        rafId = window.requestAnimationFrame(tick);
+      };
+
+      rafId = window.requestAnimationFrame(tick);
+      return () => window.cancelAnimationFrame(rafId);
+    }, [levelRef]);
+
+    return (
+      <span className="inline-flex items-end gap-[2px] h-3.5 px-0.5" aria-hidden="true">
+        {[0, 1, 2, 3, 4].map((idx) => (
+          <span
+            key={idx}
+            ref={(el) => {
+              barRefs.current[idx] = el;
+            }}
+            className="w-[2.5px] h-full rounded-full bg-amber-300 origin-bottom will-change-transform"
+            style={{ transform: 'scaleY(0.3)' }}
+          />
+        ))}
+      </span>
+    );
+  }
+);
+
+interface DialogueHistoryRowProps {
+  line: DialogueLine;
+  isActive: boolean;
+  isCopied: boolean;
+  canSeek: boolean;
+  onSeek?: (timeSec: number) => void;
+  onRetranslate: (line: DialogueLine) => void;
+  onRefine: (line: DialogueLine) => void;
+  onCopy: (line: DialogueLine) => void;
+  activeRef?: React.RefObject<HTMLDivElement | null>;
+}
+
+const DialogueHistoryRow = React.memo<DialogueHistoryRowProps>(
+  ({ line, isActive, isCopied, canSeek, onSeek, onRetranslate, onRefine, onCopy, activeRef }) => (
+    <div
+      ref={isActive ? activeRef : undefined}
+      onClick={() => {
+        if (canSeek && onSeek && line.startTime > 0) {
+          onSeek(line.startTime);
+        }
+      }}
+      className={`cf-row-in group p-2.5 rounded-xl border transition-all duration-200 ${
+        canSeek && line.startTime > 0 ? 'cursor-pointer' : ''
+      } ${
+        isActive
+          ? 'bg-amber-500/14 border-amber-500/50 shadow-sm shadow-amber-500/10'
+          : 'bg-[#0e1320]/85 border-white/6 hover:border-white/15 hover:bg-[#131a2c]/90'
+      }`}
+    >
+      <div className="flex items-center justify-between gap-2 mb-0.5">
+        <div className="flex items-center gap-1.5 min-w-0">
+          {line.speaker && (
+            <span className="text-[10px] font-bold text-violet-300 truncate">
+              [{line.speaker}]
+            </span>
+          )}
+          {line.startTime > 0 && (
+            <span className="text-[10px] font-mono text-slate-500">
+              {formatDuration(line.startTime)}
+            </span>
+          )}
+        </div>
+
+        <div
+          className="flex items-center gap-1 opacity-70 sm:opacity-0 group-hover:opacity-100 transition-opacity duration-150"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            onClick={() => onRetranslate(line)}
+            className="p-1 rounded hover:bg-white/12 text-slate-400 hover:text-amber-300 cursor-pointer"
+            title="Dịch lại câu này"
+          >
+            <RefreshCw className="w-3 h-3" />
+          </button>
+          <button
+            onClick={() => onRefine(line)}
+            className="p-1 rounded hover:bg-violet-500/25 text-slate-400 hover:text-violet-200 cursor-pointer"
+            title="Phân tích & Dịch sâu hơn"
+          >
+            <Wand2 className="w-3 h-3" />
+          </button>
+          <button
+            onClick={() => onCopy(line)}
+            className="p-1 rounded hover:bg-white/12 text-slate-400 hover:text-white cursor-pointer"
+            title="Chép"
+          >
+            {isCopied ? (
+              <Check className="w-3 h-3 text-emerald-400" />
+            ) : (
+              <Copy className="w-3 h-3" />
+            )}
+          </button>
+        </div>
+      </div>
+
+      <p className="text-[11px] text-slate-300 leading-snug">{line.originalText}</p>
+      {line.isTranslating ? (
+        <div className="h-3.5 w-3/4 rounded cf-shimmer-bar mt-1" />
+      ) : (
+        <p
+          className={`cf-trans-reveal text-xs sm:text-[13px] font-bold mt-0.5 leading-snug ${
+            isActive ? 'text-amber-300' : 'text-amber-200/90'
+          }`}
+        >
+          {line.translatedText || 'Chưa dịch'}
+        </p>
+      )}
+      {line.note && <p className="text-[10px] text-violet-300/90 mt-0.5">💡 {line.note}</p>}
+    </div>
+  )
+);
 
 interface BottomDialogueTranslatorProps {
   movieTitle: string;
@@ -244,13 +383,7 @@ export const BottomDialogueTranslator: React.FC<BottomDialogueTranslatorProps> =
             >
               <MicOff className="w-3.5 h-3.5" />
               Dừng nghe
-              {/* Live Mini Level Bar */}
-              <span className="w-8 h-1.5 bg-black/30 rounded-full overflow-hidden inline-block">
-                <span
-                  className="block h-full bg-amber-300 transition-all duration-75"
-                  style={{ width: `${Math.max(12, Math.round(audio.audioLevel * 100))}%` }}
-                />
-              </span>
+              <LiveEqualizerBars levelRef={audio.audioLevelRef} />
             </button>
           ) : (
             <div className="flex items-center gap-1">
@@ -484,7 +617,7 @@ export const BottomDialogueTranslator: React.FC<BottomDialogueTranslatorProps> =
 
       {/* OPTIONAL GLOSSARY / PRONOUN RULES BAR */}
       {showGlossaryPopover && (
-        <div className="px-3 py-2.5 bg-violet-950/40 border-b border-violet-500/30 flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
+        <div className="cf-slide-down px-3 py-2.5 bg-violet-950/40 border-b border-violet-500/30 flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
           <input
             type="text"
             value={glossaryDraft}
@@ -606,7 +739,7 @@ export const BottomDialogueTranslator: React.FC<BottomDialogueTranslatorProps> =
                 )}
               </div>
             ) : spotlightLine ? (
-              <div className="space-y-1.5">
+              <div key={spotlightLine.id} className="cf-sub-glide space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 flex-wrap">
                     {spotlightLine.speaker && (
@@ -648,21 +781,23 @@ export const BottomDialogueTranslator: React.FC<BottomDialogueTranslatorProps> =
                   {spotlightLine.originalText}
                 </p>
 
-                {/* Most Accurate Vietnamese Translation */}
-                <p className="text-base sm:text-xl font-extrabold text-amber-300 leading-snug tracking-tight">
-                  {spotlightLine.isTranslating ? (
-                    <span className="inline-flex items-center gap-1.5 text-sm text-amber-200/80">
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                      Đang dịch chuẩn theo ngữ cảnh...
-                    </span>
-                  ) : (
-                    spotlightLine.translatedText || 'Chưa dịch — bấm Dịch sâu hoặc bật tự dịch'
-                  )}
-                </p>
+                {/* Most Accurate Vietnamese Translation with silky reveal */}
+                {spotlightLine.isTranslating ? (
+                  <div className="space-y-1.5 py-0.5">
+                    <div className="h-5 w-4/5 rounded-lg cf-shimmer-bar" />
+                  </div>
+                ) : (
+                  <p
+                    key={`${spotlightLine.id}-${spotlightLine.translatedText || ''}`}
+                    className="cf-trans-reveal text-base sm:text-xl font-extrabold text-amber-300 leading-snug tracking-tight"
+                  >
+                    {spotlightLine.translatedText || 'Chưa dịch — bấm Dịch sâu hoặc bật tự dịch'}
+                  </p>
+                )}
 
                 {/* Cultural / Idiom Context Note */}
                 {spotlightLine.note && (
-                  <p className="text-[11px] text-violet-200 bg-violet-500/15 border border-violet-500/25 rounded-lg px-2.5 py-1">
+                  <p className="cf-slide-down text-[11px] text-violet-200 bg-violet-500/15 border border-violet-500/25 rounded-lg px-2.5 py-1">
                     💡 {spotlightLine.note}
                   </p>
                 )}
@@ -730,87 +865,20 @@ export const BottomDialogueTranslator: React.FC<BottomDialogueTranslatorProps> =
                 </p>
               </div>
             ) : (
-              displayList.map((line) => {
-                const isActive = spotlightLine?.id === line.id;
-                return (
-                  <div
-                    key={line.id}
-                    ref={isActive ? activeItemRef : undefined}
-                    onClick={() => {
-                      if (onSeekVideo && line.startTime > 0) {
-                        onSeekVideo(line.startTime);
-                      }
-                    }}
-                    className={`group p-2.5 rounded-xl border transition ${
-                      onSeekVideo && line.startTime > 0 ? 'cursor-pointer' : ''
-                    } ${
-                      isActive
-                        ? 'bg-amber-500/12 border-amber-500/45'
-                        : 'bg-[#0e1320]/85 border-white/6 hover:border-white/15'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2 mb-0.5">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        {line.speaker && (
-                          <span className="text-[10px] font-bold text-violet-300 truncate">
-                            [{line.speaker}]
-                          </span>
-                        )}
-                        {line.startTime > 0 && (
-                          <span className="text-[10px] font-mono text-slate-500">
-                            {formatDuration(line.startTime)}
-                          </span>
-                        )}
-                      </div>
-
-                      <div
-                        className="flex items-center gap-1 opacity-70 sm:opacity-0 group-hover:opacity-100 transition"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <button
-                          onClick={() => onRetranslateLine(line)}
-                          className="p-1 rounded hover:bg-white/12 text-slate-400 hover:text-amber-300 cursor-pointer"
-                          title="Dịch lại câu này"
-                        >
-                          <RefreshCw className="w-3 h-3" />
-                        </button>
-                        <button
-                          onClick={() => handleOpenRefine(line)}
-                          className="p-1 rounded hover:bg-violet-500/25 text-slate-400 hover:text-violet-200 cursor-pointer"
-                          title="Phân tích & Dịch sâu hơn"
-                        >
-                          <Wand2 className="w-3 h-3" />
-                        </button>
-                        <button
-                          onClick={() => handleCopy(line)}
-                          className="p-1 rounded hover:bg-white/12 text-slate-400 hover:text-white cursor-pointer"
-                          title="Chép"
-                        >
-                          {copiedId === line.id ? (
-                            <Check className="w-3 h-3 text-emerald-400" />
-                          ) : (
-                            <Copy className="w-3 h-3" />
-                          )}
-                        </button>
-                      </div>
-                    </div>
-
-                    <p className="text-[11px] text-slate-300 leading-snug">{line.originalText}</p>
-                    <p
-                      className={`text-xs sm:text-[13px] font-bold mt-0.5 leading-snug ${
-                        isActive ? 'text-amber-300' : 'text-amber-200/90'
-                      }`}
-                    >
-                      {line.isTranslating
-                        ? 'Đang dịch...'
-                        : line.translatedText || 'Chưa dịch'}
-                    </p>
-                    {line.note && (
-                      <p className="text-[10px] text-violet-300/90 mt-0.5">💡 {line.note}</p>
-                    )}
-                  </div>
-                );
-              })
+              displayList.map((line) => (
+                <DialogueHistoryRow
+                  key={line.id}
+                  line={line}
+                  isActive={spotlightLine?.id === line.id}
+                  isCopied={copiedId === line.id}
+                  canSeek={Boolean(onSeekVideo)}
+                  onSeek={onSeekVideo}
+                  onRetranslate={onRetranslateLine}
+                  onRefine={handleOpenRefine}
+                  onCopy={handleCopy}
+                  activeRef={activeItemRef}
+                />
+              ))
             )}
           </div>
         </div>
@@ -819,11 +887,11 @@ export const BottomDialogueTranslator: React.FC<BottomDialogueTranslatorProps> =
       {/* DEEP AI REFINE & IDIOM EXPLANATION MODAL */}
       {refiningLine && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+          className="cf-modal-backdrop fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
           onClick={() => setRefiningLine(null)}
         >
           <div
-            className="w-full max-w-lg rounded-2xl bg-[#0e1424] border border-violet-500/40 shadow-2xl overflow-hidden"
+            className="cf-modal-pop w-full max-w-lg rounded-2xl bg-[#0e1424] border border-violet-500/40 shadow-2xl overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between bg-[#131b30]">

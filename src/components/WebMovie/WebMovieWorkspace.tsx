@@ -5,6 +5,7 @@ import {
   ArrowRight,
   ChevronDown,
   ChevronUp,
+  EyeOff,
   ExternalLink,
   Film,
   Globe,
@@ -67,6 +68,7 @@ interface WebviewVideoState {
   url: string;
   trackCount: number;
   cinemaFocusEnabled: boolean;
+  hardsubMaskEnabled?: boolean;
 }
 
 export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
@@ -145,6 +147,7 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
   const autoFocusTriggeredUrlRef = useRef<string>('');
   const captionDebounceRef = useRef<number | null>(null);
   const translatingScriptIdsRef = useRef<Set<string>>(new Set());
+  const audioListeningRef = useRef<boolean>(false);
 
   settingsRef.current = settings;
   videoStateRef.current = videoState;
@@ -251,6 +254,11 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
   // Smart live DOM / WebVTT caption ingestion with streaming prefix stabilization
   const handleIncomingWebCaption = useCallback(
     (rawText: string, timeSec: number, source: string) => {
+      // When user is actively listening to original movie audio (e.g. overriding bad Vietsub on a movie site),
+      // ignore noisy web DOM captions unless the user manually highlighted text!
+      if (audioListeningRef.current && source !== 'selected-text') {
+        return;
+      }
       const cleaned = rawText.trim();
       if (!cleaned) return;
 
@@ -339,6 +347,7 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
       );
     },
   });
+  audioListeningRef.current = audio.isListening;
 
   // Mount native Electron <webview> cleanly with preload bridge
   useEffect(() => {
@@ -413,6 +422,11 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
           setFocusMessage(payload.reason);
           window.setTimeout(() => setFocusMessage(null), 4000);
         }
+      } else if (channel === 'cineflow:hardsub-mask-changed') {
+        setVideoState((prev) => ({
+          ...prev,
+          hardsubMaskEnabled: Boolean(payload.enabled),
+        }));
       } else if (channel === 'cineflow:text-selected') {
         if (payload.text) {
           setShowDialoguePane(true);
@@ -655,6 +669,16 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
     }
   };
 
+  const handleToggleHardsubMask = () => {
+    if (!isElectron || !webviewElRef.current) return;
+    const next = !videoState.hardsubMaskEnabled;
+    try {
+      webviewElRef.current.send('cineflow:toggle-hardsub-mask', next);
+    } catch {
+      // ignore
+    }
+  };
+
   const handleEnableNativeCaptions = () => {
     if (isElectron && webviewElRef.current) {
       try {
@@ -827,10 +851,10 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
       {/* MOBILE DRAWER FOR MOVIE SITES LIST */}
       {showSiteDrawerMobile && (
         <div
-          className="md:hidden fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex"
+          className="cf-modal-backdrop md:hidden fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex"
           onClick={() => setShowSiteDrawerMobile(false)}
         >
-          <div className="w-[84%] max-w-xs h-full" onClick={(e) => e.stopPropagation()}>
+          <div className="cf-drawer-left w-[84%] max-w-xs h-full" onClick={(e) => e.stopPropagation()}>
             <SiteListPanel
               sites={sites}
               activeSiteId={activeSite?.id || null}
@@ -963,6 +987,24 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
             </button>
           )}
 
+          {/* Hardsub Mask Toggle (Cover bad burned-in Vietsub on movies without a CC off button!) */}
+          {isElectron && (
+            <button
+              onClick={handleToggleHardsubMask}
+              className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer shrink-0 ${
+                videoState.hardsubMaskEnabled
+                  ? 'bg-sky-500/25 border-sky-400/60 text-sky-200 shadow-md shadow-sky-500/15'
+                  : 'bg-white/8 hover:bg-white/15 border-white/10 text-slate-300'
+              }`}
+              title="Làm mờ dải phụ đề Vietsub đốt cứng bị dịch sai ở đáy video (dành cho phim không có nút tắt phụ đề)"
+            >
+              <EyeOff className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">
+                {videoState.hardsubMaskEnabled ? 'Đang che sub cũ' : 'Che sub cũ'}
+              </span>
+            </button>
+          )}
+
           {/* Enable Web Native CC Shortcut */}
           {isElectron && videoState.hasDirectVideo && (
             <button
@@ -1064,7 +1106,9 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
         <div ref={splitStageRef} className="flex-1 min-h-0 flex flex-col relative overflow-hidden">
           {/* TOP PANE: MOVIE SCREEN / STREAMING WEBSITE */}
           <div
-            className="relative bg-black w-full min-h-0 overflow-hidden"
+            className={`relative bg-black w-full min-h-0 overflow-hidden ${
+              isDraggingSplit ? '' : 'transition-[height] duration-200 ease-out'
+            }`}
             style={{
               height: showDialoguePane ? `${topPanePercent}%` : '100%',
             }}
@@ -1145,7 +1189,9 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
           {/* BOTTOM PANE: DIALOGUE & MOST ACCURATE TRANSLATION FRAME */}
           {showDialoguePane && (
             <div
-              className="w-full min-h-0 overflow-hidden"
+              className={`w-full min-h-0 overflow-hidden ${
+                isDraggingSplit ? '' : 'transition-[height] duration-200 ease-out'
+              }`}
               style={{
                 height: `calc(${100 - topPanePercent}% - 20px)`,
               }}
