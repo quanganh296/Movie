@@ -37,6 +37,10 @@ app.setPath('cache', localCacheDir);
 app.setPath('temp', localTempDir);
 app.setAppLogsPath(localLogsDir);
 
+// Never let stray background/network rejections crash the desktop app!
+process.on('uncaughtException', () => {});
+process.on('unhandledRejection', () => {});
+
 const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged;
 const WEBVIEW_PARTITION = 'persist:cineflow_apps';
 const COMPANION_PORT = 17890;

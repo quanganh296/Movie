@@ -455,19 +455,35 @@ export function useMovieAudioTranslator({
         const audioCtx = new AudioCtx();
         const source = audioCtx.createMediaStreamSource(stream);
 
-        // Parallel voiceband (300Hz-3400Hz) filter for accurate dialogue pause detection over BGM
+        // Vocal clarity chain for Whisper: strip booming battle bass (<110Hz) & lift human voice presence (+3.5dB @ 2.4kHz)
+        const highPassFilter = audioCtx.createBiquadFilter();
+        highPassFilter.type = 'highpass';
+        highPassFilter.frequency.value = 110;
+        highPassFilter.Q.value = 0.7;
+
+        const vocalPresenceFilter = audioCtx.createBiquadFilter();
+        vocalPresenceFilter.type = 'peaking';
+        vocalPresenceFilter.frequency.value = 2400;
+        vocalPresenceFilter.Q.value = 1.0;
+        vocalPresenceFilter.gain.value = 3.5;
+
+        source.connect(highPassFilter);
+        highPassFilter.connect(vocalPresenceFilter);
+
+        // Parallel voiceband (300Hz-3400Hz) analyzer for accurate dialogue pause detection over loud movie/anime BGM
         const voiceFilter = audioCtx.createBiquadFilter();
         voiceFilter.type = 'bandpass';
         voiceFilter.frequency.value = 1200;
-        voiceFilter.Q.value = 0.75;
+        voiceFilter.Q.value = 0.8;
 
         const voiceAnalyser = audioCtx.createAnalyser();
         voiceAnalyser.fftSize = 1024;
         const voiceTimeData = new Float32Array(voiceAnalyser.fftSize);
-        source.connect(voiceFilter);
+        vocalPresenceFilter.connect(voiceFilter);
         voiceFilter.connect(voiceAnalyser);
 
-        const processor = audioCtx.createScriptProcessor(2048, 1, 1);
+        // Lightweight 4096-sample buffer (~11 callbacks/sec, zero UI pressure!) fed by vocal-enhanced audio
+        const processor = audioCtx.createScriptProcessor(4096, 1, 1);
 
         streamRef.current = stream;
         audioCtxRef.current = audioCtx;
@@ -507,17 +523,17 @@ export function useMovieAudioTranslator({
         let queuedLatest: { chunks: Float32Array[]; sampleRate: number; time: number } | null = null;
         let noiseFloor = mode === 'system-audio' ? 0.008 : 0.012;
 
-        const BASE_THRESHOLD = mode === 'system-audio' ? 0.01 : 0.015;
-        const SILENCE_FLUSH_MS = 300; // Ultra-snappy pause detection!
-        const MAX_UTTERANCE_MS = 2350; // Crisp ~2.3s streaming window!
-        const MIN_UTTERANCE_MS = 450;
-        const OVERLAP_CHUNKS = 6; // ~250ms smooth tail overlap
+        const BASE_THRESHOLD = mode === 'system-audio' ? 0.012 : 0.016;
+        const SILENCE_FLUSH_MS = 380; // Crisp natural pause detection without chopping mid-word
+        const MAX_UTTERANCE_MS = 3500; // Keeps complete Japanese/Chinese clauses intact!
+        const MIN_UTTERANCE_MS = 650; // Ignores tiny 0.4s sword-slash/impact SFX bursts!
+        const OVERLAP_CHUNKS = 3; // ~250ms smooth tail overlap at 4096 buffer size
 
         const processBatch = (chunksToSend: Float32Array[], sampleRate: number, capturedTime: number) => {
           if (!activeRef.current || chunksToSend.length === 0) return;
 
           const merged = concatFloat32Arrays(chunksToSend);
-          if (merged.length < sampleRate * 0.42) return;
+          if (merged.length < sampleRate * 0.6) return;
 
           // If worker is busy, hold ONLY the latest fresh chunk so we stay real-time with zero backlog!
           if (isWorkerBusy) {
@@ -659,7 +675,7 @@ export function useMovieAudioTranslator({
 
         const silentGain = audioCtx.createGain();
         silentGain.gain.value = 0;
-        source.connect(processor);
+        vocalPresenceFilter.connect(processor);
         processor.connect(silentGain);
         silentGain.connect(audioCtx.destination);
 
