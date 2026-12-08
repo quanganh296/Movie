@@ -4,7 +4,7 @@ const path = require('path');
 const os = require('os');
 const http = require('http');
 const { pathToFileURL } = require('url');
-const { transcribeLocalPcm, getWhisperPipeline } = require('./local-whisper.cjs');
+const { transcribeLocalPcm, getWhisperPipeline, resetDetectedLanguage } = require('./local-whisper.cjs');
 
 // Keep ALL app data, cookies, cache, logs, temp, and local Whisper models strictly inside
 // the app's own folder (e.g. D:\PrivateApp\Movie\CineFlow-Data) — NEVER write to C:\Users\...\AppData!
@@ -70,29 +70,161 @@ function getLocalIPv4Addresses() {
   return ips;
 }
 
-async function googleGtxTranslate(text, sourceLang = 'auto', targetLang = 'vi') {
-  const params = new URLSearchParams({
-    client: 'gtx',
-    sl: sourceLang || 'auto',
-    tl: targetLang || 'vi',
-    dt: 't',
-    q: text || '',
-  });
-  const response = await fetch(
-    `https://translate.googleapis.com/translate_a/single?${params.toString()}`,
-    {
-      headers: { 'User-Agent': 'Mozilla/5.0' },
+function inferScriptSourceLang(text, fallback = 'auto') {
+  if (fallback && fallback !== 'auto') return fallback;
+  const s = String(text || '');
+  if (/[\u3040-\u309F\u30A0-\u30FF]/.test(s)) return 'ja';
+  if (/[\uAC00-\uD7AF\u1100-\u11FF]/.test(s)) return 'ko';
+  if (/[\u0E00-\u0E7F]/.test(s)) return 'th';
+  if (/[\u0400-\u04FF]/.test(s)) return 'ru';
+  if (/[\u4E00-\u9FFF]/.test(s)) return 'zh-CN';
+  if (/[ăâđêôơưàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ]/i.test(s)) return 'vi';
+  return 'auto';
+}
+
+function polishVietnameseSubtitle(raw) {
+  return String(raw || '')
+    .replace(/\u3000/g, ' ')
+    .replace(/[。]/g, '.')
+    .replace(/[，、]/g, ', ')
+    .replace(/[！]/g, '!')
+    .replace(/[？]/g, '?')
+    .replace(/[「『]/g, '"')
+    .replace(/[」』]/g, '"')
+    .replace(/\s+([,.!?])/g, '$1')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+const UA_HEADER = {
+  'User-Agent':
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+};
+
+async function translateViaGoogleClients(text, sl, tl) {
+  // Pool 1 & 2: dict-chrome-ex endpoints (high quality Neural MT, resilient against GTX 429)
+  const dictHosts = [
+    'https://clients5.google.com/translate_a/t',
+    'https://translate.googleapis.com/translate_a/t',
+  ];
+  for (const base of dictHosts) {
+    try {
+      const params = new URLSearchParams({
+        client: 'dict-chrome-ex',
+        sl,
+        tl,
+        q: text,
+      });
+      const res = await fetch(`${base}?${params.toString()}`, { headers: UA_HEADER });
+      if (!res.ok) continue;
+      const data = await res.json();
+      let translated = '';
+      let detected = sl;
+      if (Array.isArray(data)) {
+        if (typeof data[0] === 'string') {
+          translated = data[0];
+        } else if (Array.isArray(data[0]) && typeof data[0][0] === 'string') {
+          translated = data[0][0];
+          if (typeof data[0][1] === 'string') detected = data[0][1];
+        }
+      }
+      if (translated && translated.trim()) {
+        return { translatedText: translated.trim(), detectedLang: detected };
+      }
+    } catch {
+      // try next pool
     }
-  );
-  if (!response.ok) {
-    throw new Error(`Translate upstream status ${response.status}`);
   }
-  const data = await response.json();
-  const translatedText = Array.isArray(data?.[0])
-    ? data[0].map((seg) => (Array.isArray(seg) ? seg[0] : '')).join('')
-    : text;
-  const detectedLang = typeof data?.[2] === 'string' ? data[2] : sourceLang;
-  return { translatedText, detectedLang };
+
+  // Pool 3: standard Google GTX endpoint
+  try {
+    const params = new URLSearchParams({
+      client: 'gtx',
+      sl,
+      tl,
+      dt: 't',
+      q: text,
+    });
+    const res = await fetch(`https://translate.googleapis.com/translate_a/single?${params.toString()}`, {
+      headers: UA_HEADER,
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const translatedText = Array.isArray(data?.[0])
+        ? data[0].map((seg) => (Array.isArray(seg) ? seg[0] : '')).join('')
+        : '';
+      const detectedLang = typeof data?.[2] === 'string' ? data[2] : sl;
+      if (translatedText.trim()) {
+        return { translatedText: translatedText.trim(), detectedLang };
+      }
+    }
+  } catch {
+    // fall through
+  }
+
+  // Pool 4: MyMemory with EXPLICIT script-detected language (NEVER blind en|vi on Japanese/Chinese!)
+  const myMemSource = sl === 'auto' ? 'en' : sl;
+  const mmRes = await fetch(
+    `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${encodeURIComponent(
+      `${myMemSource}|${tl}`
+    )}`,
+    { headers: UA_HEADER }
+  );
+  if (!mmRes.ok) {
+    throw new Error(`Translate upstream failed (${mmRes.status})`);
+  }
+  const mmData = await mmRes.json();
+  const translated = String(mmData?.responseData?.translatedText || '').trim();
+  if (!translated) throw new Error('Empty translation response');
+  return { translatedText: translated, detectedLang: myMemSource };
+}
+
+async function googleGtxTranslate(text, sourceLang = 'auto', targetLang = 'vi', prevContextLine = '') {
+  const cleaned = String(text || '').trim();
+  if (!cleaned) return { translatedText: '', detectedLang: sourceLang };
+
+  const sl = inferScriptSourceLang(cleaned, sourceLang);
+  const tl = targetLang || 'vi';
+
+  // Skip translation if dialogue is already in the target language
+  if (sl !== 'auto' && sl.split('-')[0].toLowerCase() === tl.split('-')[0].toLowerCase()) {
+    return { translatedText: cleaned, detectedLang: sl };
+  }
+
+  // Context-aware NMT: for short movie sentences (especially Japanese/Chinese/Korean where pronouns/subjects
+  // are often omitted), include 1 preceding dialogue line on a separate line so Neural MT preserves context!
+  const prevClean = String(prevContextLine || '').trim();
+  const canUseContext =
+    prevClean.length >= 2 &&
+    prevClean.length <= 160 &&
+    cleaned.length <= 140 &&
+    !cleaned.includes('\n') &&
+    !prevClean.includes('\n');
+
+  if (canUseContext) {
+    try {
+      const combined = `${prevClean}\n${cleaned}`;
+      const res = await translateViaGoogleClients(combined, sl, tl);
+      const parts = res.translatedText
+        .split(/\r?\n/)
+        .map((p) => p.trim())
+        .filter(Boolean);
+      if (parts.length >= 2) {
+        return {
+          translatedText: polishVietnameseSubtitle(parts[parts.length - 1]),
+          detectedLang: res.detectedLang || sl,
+        };
+      }
+    } catch {
+      // fall through to single-line translate
+    }
+  }
+
+  const single = await translateViaGoogleClients(cleaned, sl, tl);
+  return {
+    translatedText: polishVietnameseSubtitle(single.translatedText),
+    detectedLang: single.detectedLang || sl,
+  };
 }
 
 function broadcastCompanionEvent(eventName, payload) {
@@ -451,15 +583,15 @@ app.on('web-contents-created', (_event, contents) => {
 });
 
 // --- IPC Handlers ---
-ipcMain.handle('cineflow:translate', async (_event, { text, sourceLang, targetLang }) => {
-  return googleGtxTranslate(text, sourceLang, targetLang);
+ipcMain.handle('cineflow:translate', async (_event, { text, sourceLang, targetLang, prevContextLine }) => {
+  return googleGtxTranslate(text, sourceLang, targetLang, prevContextLine);
 });
 
 ipcMain.handle('cineflow:transcribe-local', async (_event, { samples, language, modelSize }) => {
   return transcribeLocalPcm({
     samples,
     language,
-    modelSize: modelSize || 'tiny',
+    modelSize: modelSize || 'base',
     onProgress: (info) => {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('cineflow:local-whisper-progress', info);
@@ -469,12 +601,17 @@ ipcMain.handle('cineflow:transcribe-local', async (_event, { samples, language, 
 });
 
 ipcMain.handle('cineflow:warmup-local-whisper', async (_event, { modelSize }) => {
-  await getWhisperPipeline(modelSize || 'tiny', (info) => {
+  await getWhisperPipeline(modelSize || 'base', (info) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('cineflow:local-whisper-progress', info);
     }
   });
   return { ready: true };
+});
+
+ipcMain.handle('cineflow:reset-detected-lang', () => {
+  resetDetectedLanguage();
+  return { ok: true };
 });
 
 ipcMain.handle('cineflow:fetch-subtitle', async (_event, url) => {

@@ -16,13 +16,23 @@ export function loadAppData(): AppDataSnapshot {
       };
     }
     const parsed = JSON.parse(raw) as Partial<AppDataSnapshot>;
+    const mergedSettings: AppSettings = { ...DEFAULT_SETTINGS, ...(parsed.settings || {}) };
+    // Upgrade legacy v1 defaults (en-US / tiny) once to auto-detect + balanced base INT8
+    if ((parsed.version || 1) < 2) {
+      if (mergedSettings.liveCaptionLang === 'en-US') {
+        mergedSettings.liveCaptionLang = 'auto';
+      }
+      if (mergedSettings.localWhisperModel === 'tiny') {
+        mergedSettings.localWhisperModel = 'base';
+      }
+    }
     return {
-      version: 1,
+      version: 2,
       movies: Array.isArray(parsed.movies) && parsed.movies.length > 0 ? parsed.movies : DEFAULT_MOVIES,
       playlists:
         Array.isArray(parsed.playlists) && parsed.playlists.length > 0 ? parsed.playlists : DEFAULT_PLAYLISTS,
       apps: Array.isArray(parsed.apps) && parsed.apps.length > 0 ? parsed.apps : DEFAULT_APPS,
-      settings: { ...DEFAULT_SETTINGS, ...(parsed.settings || {}) },
+      settings: mergedSettings,
     };
   } catch {
     return {
@@ -45,7 +55,7 @@ export function saveAppData(data: {
     // Strip transient blob: local file URLs from persisting broken references only if needed,
     // actually keep metadata so user sees their library and can re-link local files cleanly.
     const snapshot: AppDataSnapshot = {
-      version: 1,
+      version: 2,
       movies: data.movies,
       playlists: data.playlists,
       apps: data.apps,

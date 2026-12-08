@@ -6,6 +6,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   translate: (payload) => ipcRenderer.invoke('cineflow:translate', payload),
   transcribeLocalAudio: (payload) => ipcRenderer.invoke('cineflow:transcribe-local', payload),
   warmupLocalWhisper: (payload) => ipcRenderer.invoke('cineflow:warmup-local-whisper', payload),
+  resetDetectedLanguage: () => ipcRenderer.invoke('cineflow:reset-detected-lang'),
   fetchSubtitle: (url) => ipcRenderer.invoke('cineflow:fetch-subtitle', url),
   getWebviewPreload: () => ipcRenderer.invoke('cineflow:get-webview-preload'),
   setPopupBlocker: (enabled) => ipcRenderer.invoke('cineflow:set-popup-blocker', enabled),

@@ -6,8 +6,8 @@ import {
   encodeMonoWav,
 } from '../utils/audioWavEncoder';
 import {
+  detectLanguageFromText,
   transcribeAndTranslateAudio,
-  transcribeAndTranslateLocalPcm,
   translateContextualDialogue,
 } from '../utils/translator';
 import { createId } from '../utils/mediaUtils';
@@ -59,18 +59,19 @@ interface UseMovieAudioTranslatorOptions {
     translatedText?: string;
   }>;
   onLineCaptured: (line: DialogueLine) => void;
+  onLineUpdated?: (lineId: string, patch: Partial<DialogueLine>) => void;
 }
 
 /**
- * 100% Free-First Real-Time Movie Audio Capture & Translator (ZERO API KEY REQUIRED!):
- * 1. PC Desktop (.exe / Electron):
- *    Captures pristine movie audio directly via Windows WASAPI Loopback (or Mic) ->
- *    Web Audio VAD -> Built-in Free Local Offline Whisper AI (no API key!) + Free Translator!
- *    (Optionally uses Gemini Audio / Whisper API only if user explicitly configured one.)
- * 2. Mobile Android (.apk / Capacitor):
- *    Uses native Android OS SpeechRecognizer bridge (window.AndroidSpeech) — 100% free, zero API key!
- * 3. Web Browser (Chrome/Edge):
- *    Uses free Browser Web Speech API — zero API key!
+ * Low-Latency Free-First Real-Time Movie Audio Capture & Translator (ZERO API KEY REQUIRED!):
+ * - PC Desktop (.exe / Electron):
+ *   Windows WASAPI Loopback -> Bandpass Voice-Only Adaptive VAD (ignores movie BGM!) ->
+ *   3s max chunk w/ 300ms tail overlap -> Single-Pass INT8 Local Whisper w/ True 99-Lang Auto-Detect ->
+ *   Instant progressive display + Context-Aware Multi-Pool Free Translation!
+ * - Mobile Android (.apk / Capacitor):
+ *   Native Android OS SpeechRecognizer bridge (window.AndroidSpeech) — 100% free!
+ * - Web Browser (Chrome/Edge):
+ *   Free Browser Web Speech API!
  */
 export function useMovieAudioTranslator({
   settings,
@@ -78,6 +79,7 @@ export function useMovieAudioTranslator({
   getCurrentTime,
   getRecentHistory,
   onLineCaptured,
+  onLineUpdated,
 }: UseMovieAudioTranslatorOptions) {
   const isElectron = Boolean(window.electronAPI?.isElectron);
   const hasLocalWhisper = Boolean(window.electronAPI?.transcribeLocalAudio);
@@ -86,9 +88,10 @@ export function useMovieAudioTranslator({
 
   const [isListening, setIsListening] = useState(false);
   const [activeMode, setActiveMode] = useState<AudioInputMode | null>(null);
-  const [audioLevel, setAudioLevel] = useState(0); // 0..1 visual meter
+  const [audioLevel, setAudioLevel] = useState(0);
   const [isProcessingChunk, setIsProcessingChunk] = useState(false);
   const [modelProgress, setModelProgress] = useState<LocalWhisperProgress | null>(null);
+  const [detectedLang, setDetectedLang] = useState<string>('');
   const [interimText, setInterimText] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [statusLabel, setStatusLabel] = useState<string>('');
@@ -96,16 +99,17 @@ export function useMovieAudioTranslator({
   const settingsRef = useRef(settings);
   const movieTitleRef = useRef(movieTitle);
   const onLineCapturedRef = useRef(onLineCaptured);
+  const onLineUpdatedRef = useRef(onLineUpdated);
   const getCurrentTimeRef = useRef(getCurrentTime);
   const getRecentHistoryRef = useRef(getRecentHistory);
 
   settingsRef.current = settings;
   movieTitleRef.current = movieTitle;
   onLineCapturedRef.current = onLineCaptured;
+  onLineUpdatedRef.current = onLineUpdated;
   getCurrentTimeRef.current = getCurrentTime;
   getRecentHistoryRef.current = getRecentHistory;
 
-  // Cleanup refs
   const streamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
@@ -114,7 +118,7 @@ export function useMovieAudioTranslator({
   const activeRef = useRef(false);
   const androidActiveRef = useRef(false);
 
-  // Subscribe to Electron local Whisper model download progress (first-time setup only)
+  // Subscribe to Electron local Whisper model download progress
   useEffect(() => {
     if (!window.electronAPI?.onLocalWhisperProgress) return;
     return window.electronAPI.onLocalWhisperProgress((info) => {
@@ -124,6 +128,19 @@ export function useMovieAudioTranslator({
         setModelProgress(info);
       }
     });
+  }, []);
+
+  // Reset sticky auto-detected language when user explicitly switches language setting
+  useEffect(() => {
+    if (settings.liveCaptionLang !== 'auto') {
+      setDetectedLang('');
+    }
+    window.electronAPI?.resetDetectedLanguage?.().catch(() => {});
+  }, [settings.liveCaptionLang]);
+
+  const resetDetectedLang = useCallback(() => {
+    setDetectedLang('');
+    window.electronAPI?.resetDetectedLanguage?.().catch(() => {});
   }, []);
 
   const stop = useCallback(() => {
@@ -179,10 +196,8 @@ export function useMovieAudioTranslator({
     }
   }, []);
 
-  // Determine whether user explicitly configured a cloud audio API AND wants to use it
   const shouldUseCloudAudioApi = useCallback(() => {
     const s = settingsRef.current;
-    // If user chose Free Translation mode or explicitly Local Whisper -> ALWAYS stay 100% Free!
     if (s.audioCaptureEngine === 'local-whisper') return false;
     if (s.translationEngine === 'free-auto' && s.audioCaptureEngine === 'auto') return false;
 
@@ -199,41 +214,108 @@ export function useMovieAudioTranslator({
     return hasGemini || hasWhisper;
   }, []);
 
-  const handleRecognizedPhrase = useCallback((transcript: string, source: 'mic' | 'audio-loopback') => {
-    const cleaned = transcript.trim();
-    if (!cleaned) return;
-    const capturedTime = getCurrentTimeRef.current ? getCurrentTimeRef.current() : 0;
-    const id = createId('sp');
+  // Emit original dialogue IMMEDIATELY and update translation asynchronously for lowest perceived latency
+  const emitAndTranslateProgressively = useCallback(
+    (
+      originalText: string,
+      source: 'mic' | 'audio-loopback',
+      capturedTime: number,
+      detectedSourceLang?: string,
+      speaker?: string
+    ) => {
+      const cleaned = originalText.trim();
+      if (!cleaned) return;
+      const id = createId('aud');
+      const resolvedLang = detectLanguageFromText(
+        cleaned,
+        detectedSourceLang ||
+          (settingsRef.current.liveCaptionLang !== 'auto'
+            ? settingsRef.current.liveCaptionLang
+            : 'auto')
+      );
 
-    translateContextualDialogue(cleaned, settingsRef.current, {
-      movieTitle: movieTitleRef.current,
-      recentHistory: getRecentHistoryRef.current ? getRecentHistoryRef.current() : [],
-    })
-      .then((translated) => {
+      if (resolvedLang && resolvedLang !== 'auto') {
+        setDetectedLang(resolvedLang);
+      }
+
+      const recentHistory = getRecentHistoryRef.current ? getRecentHistoryRef.current() : [];
+
+      if (onLineUpdatedRef.current) {
+        // Progressive 2-step emit: show original immediately, fill translation in ~200ms!
         onLineCapturedRef.current({
           id,
           startTime: capturedTime,
           endTime: capturedTime + 4,
+          speaker,
           originalText: cleaned,
-          translatedText: translated.translatedText,
-          note: translated.note,
+          isTranslating: true,
           isLive: true,
           source,
         });
-      })
-      .catch(() => {
-        onLineCapturedRef.current({
-          id,
-          startTime: capturedTime,
-          endTime: capturedTime + 4,
-          originalText: cleaned,
-          isLive: true,
-          source,
-        });
-      });
-  }, []);
 
-  // Listen to native Android SpeechRecognizer events when running inside CineFlow Android APK
+        translateContextualDialogue(
+          cleaned,
+          settingsRef.current,
+          {
+            movieTitle: movieTitleRef.current,
+            detectedSourceLang: resolvedLang,
+            recentHistory,
+          },
+          speaker
+        )
+          .then((res) => {
+            onLineUpdatedRef.current?.(id, {
+              translatedText: res.translatedText,
+              note: res.note,
+              isTranslating: false,
+            });
+          })
+          .catch(() => {
+            onLineUpdatedRef.current?.(id, { isTranslating: false });
+          });
+        return;
+      }
+
+      // Single-callback fallback (for CinemaPlayerView liveCaption)
+      translateContextualDialogue(
+        cleaned,
+        settingsRef.current,
+        {
+          movieTitle: movieTitleRef.current,
+          detectedSourceLang: resolvedLang,
+          recentHistory,
+        },
+        speaker
+      )
+        .then((res) => {
+          onLineCapturedRef.current({
+            id,
+            startTime: capturedTime,
+            endTime: capturedTime + 4,
+            speaker,
+            originalText: cleaned,
+            translatedText: res.translatedText,
+            note: res.note,
+            isLive: true,
+            source,
+          });
+        })
+        .catch(() => {
+          onLineCapturedRef.current({
+            id,
+            startTime: capturedTime,
+            endTime: capturedTime + 4,
+            speaker,
+            originalText: cleaned,
+            isLive: true,
+            source,
+          });
+        });
+    },
+    []
+  );
+
+  // Listen to native Android SpeechRecognizer events
   useEffect(() => {
     const onAndroidSpeech = (ev: Event) => {
       if (!androidActiveRef.current) return;
@@ -244,7 +326,8 @@ export function useMovieAudioTranslator({
       } else if (detail.type === 'final') {
         setInterimText('');
         if (detail.text) {
-          handleRecognizedPhrase(detail.text, 'mic');
+          const t = getCurrentTimeRef.current ? getCurrentTimeRef.current() : 0;
+          emitAndTranslateProgressively(detail.text, 'mic', t);
         }
       } else if (detail.type === 'rms') {
         const v = Number.parseFloat(detail.text);
@@ -257,7 +340,7 @@ export function useMovieAudioTranslator({
 
     window.addEventListener('cineflow-android-speech', onAndroidSpeech);
     return () => window.removeEventListener('cineflow-android-speech', onAndroidSpeech);
-  }, [handleRecognizedPhrase, stop]);
+  }, [emitAndTranslateProgressively, stop]);
 
   const startAndroidSpeech = useCallback(() => {
     stop();
@@ -271,8 +354,12 @@ export function useMovieAudioTranslator({
     setIsListening(true);
     setActiveMode('android-speech');
     setStatusLabel('Đang nghe giọng phim miễn phí (Android)...');
+    const langParam =
+      settingsRef.current.liveCaptionLang === 'auto'
+        ? 'en-US'
+        : settingsRef.current.liveCaptionLang || 'en-US';
     try {
-      window.AndroidSpeech.start(settingsRef.current.liveCaptionLang || 'en-US');
+      window.AndroidSpeech.start(langParam);
     } catch (err: any) {
       stop();
       setError(err?.message || 'Không thể bật nhận diện giọng nói Android.');
@@ -288,7 +375,6 @@ export function useMovieAudioTranslator({
       const canUseLocal = hasLocalWhisper;
 
       if (!useCloud && !canUseLocal) {
-        // Fallback to native Android or Browser speech cleanly without asking for API keys!
         if (hasAndroidSpeech) {
           startAndroidSpeech();
           return;
@@ -313,7 +399,6 @@ export function useMovieAudioTranslator({
               autoGainControl: false,
             } as MediaTrackConstraints,
           });
-          // Drop video tracks immediately — keep ONLY pristine movie audio!
           stream.getVideoTracks().forEach((vt) => {
             vt.stop();
             stream.removeTrack(vt);
@@ -338,7 +423,21 @@ export function useMovieAudioTranslator({
           (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
         const audioCtx = new AudioCtx();
         const source = audioCtx.createMediaStreamSource(stream);
-        const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+
+        // Parallel voiceband (300Hz-3400Hz) analyzer so VAD detects dialogue pauses cleanly over movie BGM!
+        const voiceFilter = audioCtx.createBiquadFilter();
+        voiceFilter.type = 'bandpass';
+        voiceFilter.frequency.value = 1200;
+        voiceFilter.Q.value = 0.75;
+
+        const voiceAnalyser = audioCtx.createAnalyser();
+        voiceAnalyser.fftSize = 1024;
+        const voiceTimeData = new Float32Array(voiceAnalyser.fftSize);
+        source.connect(voiceFilter);
+        voiceFilter.connect(voiceAnalyser);
+
+        // Raw clean PCM capture processor (2048 samples ≈ 42ms frame granularity for ultra-low latency!)
+        const processor = audioCtx.createScriptProcessor(2048, 1, 1);
 
         streamRef.current = stream;
         audioCtxRef.current = audioCtx;
@@ -351,16 +450,16 @@ export function useMovieAudioTranslator({
           mode === 'system-audio'
             ? useCloud
               ? 'Đang nghe âm thanh phim (PC Loopback • AI Cloud)...'
-              : 'Đang nghe âm thanh phim miễn phí (PC Loopback • Không cần API)...'
+              : 'Đang nghe âm thanh phim miễn phí (PC Loopback • Trễ thấp)...'
             : useCloud
               ? 'Đang nghe Microphone (AI Cloud)...'
               : 'Đang nghe Microphone miễn phí (Whisper Cục Bộ)...'
         );
 
-        // Pre-warm free local Whisper model immediately so user sees first-time download progress right away!
+        // Pre-warm local Whisper immediately so first-time download starts right away
         if (!useCloud && window.electronAPI?.warmupLocalWhisper) {
           window.electronAPI
-            .warmupLocalWhisper({ modelSize: settingsRef.current.localWhisperModel || 'tiny' })
+            .warmupLocalWhisper({ modelSize: settingsRef.current.localWhisperModel || 'base' })
             .catch((err: any) => {
               setError(
                 err?.message ||
@@ -370,97 +469,133 @@ export function useMovieAudioTranslator({
         }
 
         let speechChunks: Float32Array[] = [];
+        let preRollChunks: Float32Array[] = []; // ~200ms pre-roll so first syllable is never clipped!
         let speechStartedAt = 0;
         let lastVoiceAt = 0;
         let isSpeaking = false;
         let pendingJobs = 0;
+        let noiseFloor = mode === 'system-audio' ? 0.008 : 0.012;
 
-        const SPEECH_RMS_THRESHOLD = mode === 'system-audio' ? 0.011 : 0.018;
-        const SILENCE_FLUSH_MS = 700;
-        const MAX_UTTERANCE_MS = 5800;
-        const MIN_UTTERANCE_MS = 850;
+        const BASE_THRESHOLD = mode === 'system-audio' ? 0.01 : 0.015;
+        const SILENCE_FLUSH_MS = 360; // Snappy pause detection!
+        const MAX_UTTERANCE_MS = 3000; // Max 3.0s window -> cuts lag in half!
+        const MIN_UTTERANCE_MS = 480;
+        const OVERLAP_CHUNKS = 6; // ~250ms overlap carried into next chunk on max-length flush
 
         const flushUtterance = (chunksToSend: Float32Array[], sampleRate: number) => {
           if (!activeRef.current || chunksToSend.length === 0) return;
           if (pendingJobs >= 2) return;
 
           const merged = concatFloat32Arrays(chunksToSend);
-          if (merged.length < sampleRate * 0.6) return;
+          if (merged.length < sampleRate * 0.45) return;
 
           const capturedTime = getCurrentTimeRef.current ? getCurrentTimeRef.current() : 0;
-          const ctxPayload = {
-            movieTitle: movieTitleRef.current,
-            recentHistory: getRecentHistoryRef.current ? getRecentHistoryRef.current() : [],
-          };
+          const srcTag: 'audio-loopback' | 'mic' =
+            mode === 'system-audio' ? 'audio-loopback' : 'mic';
 
           pendingJobs++;
           setIsProcessingChunk(true);
 
-          const task = shouldUseCloudAudioApi()
-            ? transcribeAndTranslateAudio(
-                encodeMonoWav(merged, sampleRate, 16000),
-                settingsRef.current,
-                ctxPayload
-              ).catch((cloudErr) => {
-                // Graceful fallback to Free Local Whisper if cloud API fails!
-                if (hasLocalWhisper) {
-                  const pcm16k = downsampleBuffer(merged, sampleRate, 16000);
-                  return transcribeAndTranslateLocalPcm(pcm16k, settingsRef.current, ctxPayload);
-                }
-                throw cloudErr;
-              })
-            : transcribeAndTranslateLocalPcm(
-                downsampleBuffer(merged, sampleRate, 16000),
-                settingsRef.current,
-                ctxPayload
-              );
+          const finish = () => {
+            pendingJobs = Math.max(0, pendingJobs - 1);
+            if (pendingJobs === 0) setIsProcessingChunk(false);
+          };
 
-          task
-            .then((result) => {
-              if (!result || !result.originalText) return;
-              onLineCapturedRef.current({
-                id: createId('aud'),
-                startTime: capturedTime,
-                endTime: capturedTime + 4,
-                speaker: result.speaker,
-                originalText: result.originalText,
-                translatedText: result.translatedText,
-                note: result.note,
-                isLive: true,
-                source: mode === 'system-audio' ? 'audio-loopback' : 'mic',
-              });
+          if (shouldUseCloudAudioApi()) {
+            const ctxPayload = {
+              movieTitle: movieTitleRef.current,
+              recentHistory: getRecentHistoryRef.current ? getRecentHistoryRef.current() : [],
+            };
+            transcribeAndTranslateAudio(
+              encodeMonoWav(merged, sampleRate, 16000),
+              settingsRef.current,
+              ctxPayload
+            )
+              .then((result) => {
+                if (!result || !result.originalText) return;
+                onLineCapturedRef.current({
+                  id: createId('aud'),
+                  startTime: capturedTime,
+                  endTime: capturedTime + 4,
+                  speaker: result.speaker,
+                  originalText: result.originalText,
+                  translatedText: result.translatedText,
+                  note: result.note,
+                  isLive: true,
+                  source: srcTag,
+                });
+              })
+              .catch(async () => {
+                // Fallback to free local Whisper seamlessly
+                if (!window.electronAPI?.transcribeLocalAudio) return;
+                const pcm16k = downsampleBuffer(merged, sampleRate, 16000);
+                const stt = await window.electronAPI.transcribeLocalAudio({
+                  samples: pcm16k,
+                  language: settingsRef.current.liveCaptionLang || 'auto',
+                  modelSize: settingsRef.current.localWhisperModel || 'base',
+                });
+                if (stt?.text) {
+                  emitAndTranslateProgressively(stt.text, srcTag, capturedTime, stt.detectedLang);
+                }
+              })
+              .finally(finish);
+            return;
+          }
+
+          // 100% Free Local Whisper (PC Desktop) with progressive display!
+          const pcm16k = downsampleBuffer(merged, sampleRate, 16000);
+          window.electronAPI!
+            .transcribeLocalAudio({
+              samples: pcm16k,
+              language: settingsRef.current.liveCaptionLang || 'auto',
+              modelSize: settingsRef.current.localWhisperModel || 'base',
+            })
+            .then((stt) => {
+              if (!stt?.text) return;
+              emitAndTranslateProgressively(stt.text, srcTag, capturedTime, stt.detectedLang);
             })
             .catch((err: any) => {
               setError(err?.message || 'Lỗi nhận diện âm thanh phim.');
             })
-            .finally(() => {
-              pendingJobs = Math.max(0, pendingJobs - 1);
-              if (pendingJobs === 0) setIsProcessingChunk(false);
-            });
+            .finally(finish);
         };
 
         processor.onaudioprocess = (ev) => {
           if (!activeRef.current) return;
           const input = ev.inputBuffer.getChannelData(0);
+          const chunkCopy = new Float32Array(input);
 
-          let sumSq = 0;
-          for (let i = 0; i < input.length; i++) {
-            sumSq += input[i] * input[i];
+          // Measure voiceband RMS (filtered 300-3400Hz) for smart BGM-resistant VAD!
+          voiceAnalyser.getFloatTimeDomainData(voiceTimeData);
+          let vSumSq = 0;
+          for (let i = 0; i < voiceTimeData.length; i++) {
+            vSumSq += voiceTimeData[i] * voiceTimeData[i];
           }
-          const rms = Math.sqrt(sumSq / input.length);
-          const meter = Math.min(1, rms * 10);
-          setAudioLevel(meter);
+          const voiceRms = Math.sqrt(vSumSq / voiceTimeData.length);
+          setAudioLevel(Math.min(1, voiceRms * 12));
+
+          // Adaptive background noise floor (tracks steady movie BGM slowly)
+          if (!isSpeaking) {
+            noiseFloor = noiseFloor * 0.96 + voiceRms * 0.04;
+          } else {
+            noiseFloor = Math.min(noiseFloor, voiceRms * 0.9 + noiseFloor * 0.1);
+          }
+          const dynamicThreshold = Math.max(BASE_THRESHOLD, Math.min(0.06, noiseFloor * 1.65));
 
           const now = Date.now();
-          if (rms >= SPEECH_RMS_THRESHOLD) {
+          if (voiceRms >= dynamicThreshold) {
             if (!isSpeaking) {
               isSpeaking = true;
               speechStartedAt = now;
+              if (preRollChunks.length > 0) {
+                speechChunks.push(...preRollChunks);
+                preRollChunks = [];
+              }
             }
             lastVoiceAt = now;
-            speechChunks.push(new Float32Array(input));
+            speechChunks.push(chunkCopy);
           } else if (isSpeaking) {
-            speechChunks.push(new Float32Array(input));
+            speechChunks.push(chunkCopy);
             const silenceDur = now - lastVoiceAt;
             const totalDur = now - speechStartedAt;
             if (silenceDur >= SILENCE_FLUSH_MS && totalDur >= MIN_UTTERANCE_MS) {
@@ -469,17 +604,21 @@ export function useMovieAudioTranslator({
               isSpeaking = false;
               flushUtterance(batch, audioCtx.sampleRate);
             }
+          } else {
+            preRollChunks.push(chunkCopy);
+            if (preRollChunks.length > 5) preRollChunks.shift();
           }
 
+          // Force snappy flush every 3.0s during continuous dialogue, keeping 250ms tail overlap!
           if (isSpeaking && now - speechStartedAt >= MAX_UTTERANCE_MS) {
             const batch = speechChunks;
-            speechChunks = [];
-            speechStartedAt = now;
+            const tail = batch.slice(-OVERLAP_CHUNKS);
+            speechChunks = [...tail];
+            speechStartedAt = now - 250;
             flushUtterance(batch, audioCtx.sampleRate);
           }
         };
 
-        // Connect through muted GainNode so movie audio never echoes/doubles
         const silentGain = audioCtx.createGain();
         silentGain.gain.value = 0;
         source.connect(processor);
@@ -494,7 +633,14 @@ export function useMovieAudioTranslator({
         setError(err?.message || 'Không thể bắt đầu thu âm thanh phim.');
       }
     },
-    [hasAndroidSpeech, hasLocalWhisper, shouldUseCloudAudioApi, startAndroidSpeech, stop]
+    [
+      emitAndTranslateProgressively,
+      hasAndroidSpeech,
+      hasLocalWhisper,
+      shouldUseCloudAudioApi,
+      startAndroidSpeech,
+      stop,
+    ]
   );
 
   const startBrowserSpeech = useCallback(() => {
@@ -522,7 +668,10 @@ export function useMovieAudioTranslator({
     const recognition = new Ctor();
     recognition.continuous = true;
     recognition.interimResults = true;
-    recognition.lang = settingsRef.current.liveCaptionLang || 'en-US';
+    recognition.lang =
+      settingsRef.current.liveCaptionLang === 'auto'
+        ? 'en-US'
+        : settingsRef.current.liveCaptionLang || 'en-US';
 
     recognition.onresult = (event) => {
       let interim = '';
@@ -531,7 +680,8 @@ export function useMovieAudioTranslator({
         const transcript = (res[0]?.transcript || '').trim();
         if (!transcript) continue;
         if (res.isFinal) {
-          handleRecognizedPhrase(transcript, 'mic');
+          const t = getCurrentTimeRef.current ? getCurrentTimeRef.current() : 0;
+          emitAndTranslateProgressively(transcript, 'mic', t);
         } else {
           interim += transcript + ' ';
         }
@@ -572,9 +722,15 @@ export function useMovieAudioTranslator({
       stop();
       setError(err?.message || 'Không thể khởi động Micro.');
     }
-  }, [hasAndroidSpeech, handleRecognizedPhrase, isElectron, startAndroidSpeech, startVadAudioCapture, stop]);
+  }, [
+    emitAndTranslateProgressively,
+    hasAndroidSpeech,
+    isElectron,
+    startAndroidSpeech,
+    startVadAudioCapture,
+    stop,
+  ]);
 
-  // Smart default start: 100% Free-First on PC (.exe), Android (.apk), and Web!
   const startSmart = useCallback(() => {
     if (isElectron) {
       void startVadAudioCapture('system-audio');
@@ -620,6 +776,8 @@ export function useMovieAudioTranslator({
     audioLevel,
     isProcessingChunk,
     modelProgress,
+    detectedLang,
+    resetDetectedLang,
     interimText,
     statusLabel,
     error,

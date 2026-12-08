@@ -29,6 +29,7 @@ import {
   LIVE_CAPTION_LANGUAGES,
   SUPPORTED_LANGUAGES,
   TRANSLATION_STYLES,
+  getLanguageShortLabel,
   refineDialogueTranslation,
   type RefinedTranslationResult,
 } from '../../utils/translator';
@@ -44,6 +45,8 @@ interface AudioControllerLike {
   audioLevel: number;
   isProcessingChunk: boolean;
   modelProgress?: { status: string; file: string; progress: number; modelId: string } | null;
+  detectedLang?: string;
+  resetDetectedLang?: () => void;
   interimText: string;
   statusLabel: string;
   error: string | null;
@@ -288,7 +291,7 @@ export const BottomDialogueTranslator: React.FC<BottomDialogueTranslatorProps> =
             value={settings.liveCaptionLang}
             onChange={(e) => onUpdateSettings({ liveCaptionLang: e.target.value })}
             className="px-2 py-1 rounded-lg bg-slate-950 border border-white/10 text-[11px] text-slate-200 focus:outline-none focus:border-amber-500"
-            title="Ngôn ngữ giọng nói trong phim"
+            title="Ngôn ngữ giọng nói trong phim (chọn Tự động tìm ngôn ngữ hoặc chọn thẳng Nhật/Trung/Hàn/Anh)"
           >
             {LIVE_CAPTION_LANGUAGES.map((l) => (
               <option key={l.code} value={l.code} className="bg-slate-950">
@@ -296,6 +299,42 @@ export const BottomDialogueTranslator: React.FC<BottomDialogueTranslatorProps> =
               </option>
             ))}
           </select>
+
+          {/* Live Auto-Detected Language Badge */}
+          {settings.liveCaptionLang === 'auto' && audio.detectedLang && (
+            <button
+              type="button"
+              onClick={() => audio.resetDetectedLang?.()}
+              className="px-2 py-1 rounded-lg bg-emerald-500/18 border border-emerald-500/40 text-[10px] font-bold text-emerald-200 whitespace-nowrap cursor-pointer hover:bg-emerald-500/28"
+              title="Ngôn ngữ phim vừa tự động nhận diện (bấm để nhận diện lại khi đổi phim)"
+            >
+              🔍 {getLanguageShortLabel(audio.detectedLang)}
+            </button>
+          )}
+
+          {/* Quick PC Whisper Model Selector (Speed vs Japanese/Chinese Accuracy) */}
+          {audio.isElectron && !audio.hasAiAudioKey && (
+            <select
+              value={settings.localWhisperModel || 'base'}
+              onChange={(e) =>
+                onUpdateSettings({
+                  localWhisperModel: e.target.value as 'tiny' | 'base' | 'small',
+                })
+              }
+              className="hidden md:block px-2 py-1 rounded-lg bg-slate-950 border border-emerald-500/30 text-[11px] text-emerald-200 focus:outline-none focus:border-emerald-400 whitespace-nowrap"
+              title="Độ chuẩn nhận diện giọng nói miễn phí trên PC (Small chuẩn nhất cho Nhật/Trung/Hàn)"
+            >
+              <option value="tiny" className="bg-slate-950 text-white">
+                ⚡ Siêu tốc (Tiny)
+              </option>
+              <option value="base" className="bg-slate-950 text-white">
+                🎯 Cân bằng (Base)
+              </option>
+              <option value="small" className="bg-slate-950 text-white">
+                ⭐ Chuẩn Nhật/Trung (Small)
+              </option>
+            </select>
+          )}
 
           <span className="text-[10px] text-slate-500">→</span>
 

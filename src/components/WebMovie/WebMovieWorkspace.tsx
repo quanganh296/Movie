@@ -333,6 +333,11 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
       setLiveHistory((prev) => [line, ...prev].slice(0, 120));
       setShowDialoguePane(true);
     },
+    onLineUpdated: (lineId, patch) => {
+      setLiveHistory((prev) =>
+        prev.map((item) => (item.id === lineId ? { ...item, ...patch } : item))
+      );
+    },
   });
 
   // Mount native Electron <webview> cleanly with preload bridge
@@ -356,6 +361,7 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
     const onNavigate = (e: any) => {
       if (e?.url) {
         setAddressDraft(e.url);
+        window.electronAPI?.resetDetectedLanguage?.().catch(() => {});
       }
     };
 

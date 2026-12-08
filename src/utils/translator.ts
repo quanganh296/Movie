@@ -16,18 +16,56 @@ export const SUPPORTED_LANGUAGES = [
   { code: 'es', label: 'Español (Tiếng Tây Ban Nha)' },
   { code: 'th', label: 'ไทย (Tiếng Thái)' },
   { code: 'de', label: 'Deutsch (Tiếng Đức)' },
+  { code: 'ru', label: 'Русский (Tiếng Nga)' },
 ];
 
 export const LIVE_CAPTION_LANGUAGES = [
-  { code: 'en-US', label: 'English (US/UK)' },
-  { code: 'ja-JP', label: '日本語 (Nhật)' },
-  { code: 'ko-KR', label: '한국어 (Hàn)' },
-  { code: 'zh-CN', label: '中文 (Trung)' },
-  { code: 'fr-FR', label: 'Français (Pháp)' },
+  { code: 'auto', label: '✨ Tự động tìm ngôn ngữ' },
+  { code: 'ja-JP', label: '日本語 (Tiếng Nhật)' },
+  { code: 'zh-CN', label: '中文 (Tiếng Trung)' },
+  { code: 'ko-KR', label: '한국어 (Tiếng Hàn)' },
+  { code: 'en-US', label: 'English (Tiếng Anh)' },
+  { code: 'th-TH', label: 'ไทย (Tiếng Thái)' },
+  { code: 'fr-FR', label: 'Français (Tiếng Pháp)' },
   { code: 'es-ES', label: 'Español (Tây Ban Nha)' },
-  { code: 'th-TH', label: 'ไทย (Thái)' },
+  { code: 'de-DE', label: 'Deutsch (Tiếng Đức)' },
+  { code: 'ru-RU', label: 'Русский (Tiếng Nga)' },
   { code: 'vi-VN', label: 'Tiếng Việt' },
 ];
+
+export function detectLanguageFromText(text: string, hint = 'auto'): string {
+  if (hint && hint !== 'auto') {
+    const lower = hint.toLowerCase();
+    if (lower.startsWith('zh')) return 'zh-CN';
+    return lower.split(/[-_]/)[0];
+  }
+  const s = String(text || '');
+  if (/[\u3040-\u309F\u30A0-\u30FF]/.test(s)) return 'ja';
+  if (/[\uAC00-\uD7AF\u1100-\u11FF]/.test(s)) return 'ko';
+  if (/[\u0E00-\u0E7F]/.test(s)) return 'th';
+  if (/[\u0400-\u04FF]/.test(s)) return 'ru';
+  if (/[\u4E00-\u9FFF]/.test(s)) return 'zh-CN';
+  if (/[ăâđêôơưàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ]/i.test(s)) {
+    return 'vi';
+  }
+  return 'auto';
+}
+
+export function getLanguageShortLabel(code?: string): string {
+  if (!code || code === 'auto') return 'Tự động';
+  const low = code.toLowerCase();
+  if (low.startsWith('ja')) return 'Nhật (JA)';
+  if (low.startsWith('zh')) return 'Trung (ZH)';
+  if (low.startsWith('ko')) return 'Hàn (KO)';
+  if (low.startsWith('en')) return 'Anh (EN)';
+  if (low.startsWith('th')) return 'Thái (TH)';
+  if (low.startsWith('fr')) return 'Pháp (FR)';
+  if (low.startsWith('es')) return 'TBN (ES)';
+  if (low.startsWith('de')) return 'Đức (DE)';
+  if (low.startsWith('ru')) return 'Nga (RU)';
+  if (low.startsWith('vi')) return 'Việt (VI)';
+  return code.toUpperCase();
+}
 
 export const TRANSLATION_STYLES: {
   id: TranslationStyle;
@@ -74,6 +112,7 @@ export const TRANSLATION_STYLES: {
 
 export interface ContextualTranslationContext {
   movieTitle?: string;
+  detectedSourceLang?: string;
   recentHistory?: Array<{
     speaker?: string;
     originalText: string;
@@ -87,6 +126,7 @@ export interface ContextualTranslationResult {
   translatedText: string;
   speaker?: string;
   note?: string;
+  detectedLang?: string;
   engineUsed: string;
 }
 
@@ -100,6 +140,7 @@ export interface RefinedTranslationResult {
 export interface AudioTranscribeTranslateResult {
   originalText: string;
   translatedText: string;
+  detectedLang?: string;
   speaker?: string;
   note?: string;
   engineUsed: string;
@@ -187,12 +228,24 @@ function safeParseJson<T>(raw: string, fallback: T): T {
 export async function translateViaFreeEngines(
   text: string,
   sourceLang: string,
-  targetLang: string
+  targetLang: string,
+  prevContextLine?: string
 ): Promise<string> {
   const trimmed = text.trim();
   if (!trimmed) return '';
 
-  const cacheKey = `${sourceLang}|${targetLang}|${trimmed}`;
+  const effectiveSource = detectLanguageFromText(trimmed, sourceLang);
+  const effectiveTarget = targetLang || 'vi';
+
+  // Skip translation if text is already in target language (e.g., Vietnamese -> Vietnamese)
+  if (
+    effectiveSource !== 'auto' &&
+    effectiveSource.split('-')[0].toLowerCase() === effectiveTarget.split('-')[0].toLowerCase()
+  ) {
+    return trimmed;
+  }
+
+  const cacheKey = `${effectiveSource}|${effectiveTarget}|${trimmed}`;
   const cached = freeCache.get(cacheKey);
   if (cached) return cached;
 
@@ -205,13 +258,14 @@ export async function translateViaFreeEngines(
     return val;
   };
 
-  // 1. Electron Desktop native IPC (zero CORS, direct GTX)
+  // 1. Electron Desktop native IPC (multi-pool Google dict-chrome-ex + GTX + context line + MyMemory)
   if (window.electronAPI?.translate) {
     try {
       const res = await window.electronAPI.translate({
         text: trimmed,
-        sourceLang,
-        targetLang,
+        sourceLang: effectiveSource,
+        targetLang: effectiveTarget,
+        prevContextLine,
       });
       if (res?.translatedText) return remember(res.translatedText);
     } catch {
@@ -224,7 +278,12 @@ export async function translateViaFreeEngines(
     const res = await fetch('/api/translate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: trimmed, sourceLang, targetLang }),
+      body: JSON.stringify({
+        text: trimmed,
+        sourceLang: effectiveSource,
+        targetLang: effectiveTarget,
+        prevContextLine,
+      }),
     });
     if (res.ok) {
       const data = await res.json();
@@ -234,12 +293,41 @@ export async function translateViaFreeEngines(
     // fall through
   }
 
-  // 3. Direct Google Translate GTX (works in Capacitor Android / permissive webviews)
+  // 3. Direct Google dict-chrome-ex (works in Capacitor Android WebView & resists GTX 429)
+  for (const base of [
+    'https://clients5.google.com/translate_a/t',
+    'https://translate.googleapis.com/translate_a/t',
+  ]) {
+    try {
+      const params = new URLSearchParams({
+        client: 'dict-chrome-ex',
+        sl: effectiveSource,
+        tl: effectiveTarget,
+        q: trimmed,
+      });
+      const res = await fetch(`${base}?${params.toString()}`);
+      if (res.ok) {
+        const data = await res.json();
+        const candidate = Array.isArray(data)
+          ? typeof data[0] === 'string'
+            ? data[0]
+            : Array.isArray(data[0]) && typeof data[0][0] === 'string'
+              ? data[0][0]
+              : ''
+          : '';
+        if (candidate.trim()) return remember(candidate.trim());
+      }
+    } catch {
+      // try next
+    }
+  }
+
+  // 4. Direct Google Translate GTX
   try {
     const params = new URLSearchParams({
       client: 'gtx',
-      sl: sourceLang || 'auto',
-      tl: targetLang || 'vi',
+      sl: effectiveSource,
+      tl: effectiveTarget,
       dt: 't',
       q: trimmed,
     });
@@ -259,16 +347,14 @@ export async function translateViaFreeEngines(
     // fall through
   }
 
-  // 4. Universal CORS-enabled MyMemory API (works from any static PWA / phone browser)
-  const myMemSource = sourceLang === 'auto' ? 'en' : sourceLang;
+  // 5. Universal CORS-enabled MyMemory API with PROPER script-detected language (fixes CJK en|vi bug!)
+  const myMemSource = effectiveSource === 'auto' ? 'en' : effectiveSource;
   const myMemUrl = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(
     trimmed
-  )}&langpair=${encodeURIComponent(`${myMemSource}|${targetLang}`)}`;
+  )}&langpair=${encodeURIComponent(`${myMemSource}|${effectiveTarget}`)}`;
   const res = await fetch(myMemUrl);
   if (!res.ok) {
-    throw new Error(
-      'Không thể kết nối dịch vụ dịch tự động. Hãy kiểm tra mạng hoặc cấu hình API AI.'
-    );
+    throw new Error('Không thể kết nối dịch vụ dịch tự động. Hãy kiểm tra kết nối mạng.');
   }
   const data = await res.json();
   const translated = data?.responseData?.translatedText;
@@ -413,14 +499,25 @@ Chỉ trả về JSON hợp lệ: {"translatedText": "...", "note": "..."}`;
     }
   }
 
+  const effectiveSource = detectLanguageFromText(
+    cleaned,
+    ctx?.detectedSourceLang || settings.sourceLang
+  );
+  const lastHistoryLine =
+    ctx?.recentHistory && ctx.recentHistory.length > 0
+      ? ctx.recentHistory[ctx.recentHistory.length - 1]?.originalText
+      : undefined;
+
   const translated = await translateViaFreeEngines(
     cleaned,
-    settings.sourceLang,
-    settings.targetLang
+    effectiveSource,
+    settings.targetLang,
+    lastHistoryLine
   );
   return {
     translatedText: translated,
     speaker: speakerHint,
+    detectedLang: effectiveSource,
     engineUsed: 'Dịch tự động miễn phí',
   };
 }
@@ -522,17 +619,26 @@ export async function transcribeAndTranslateLocalPcm(
 
   const stt = await window.electronAPI.transcribeLocalAudio({
     samples: samples16k,
-    language: settings.liveCaptionLang || 'en-US',
-    modelSize: settings.localWhisperModel || 'tiny',
+    language: settings.liveCaptionLang || 'auto',
+    modelSize: settings.localWhisperModel || 'base',
   });
 
   const originalText = String(stt?.text || '').trim();
   if (!originalText) return null;
 
-  const translated = await translateContextualDialogue(originalText, settings, ctx);
+  const detectedLang = detectLanguageFromText(
+    originalText,
+    stt?.detectedLang || (settings.liveCaptionLang !== 'auto' ? settings.liveCaptionLang : 'auto')
+  );
+
+  const translated = await translateContextualDialogue(originalText, settings, {
+    ...ctx,
+    detectedSourceLang: detectedLang,
+  });
   return {
     originalText,
     translatedText: translated.translatedText,
+    detectedLang,
     note: translated.note,
     engineUsed: `Whisper Miễn Phí (Cục bộ) + ${translated.engineUsed}`,
   };

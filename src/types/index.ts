@@ -100,7 +100,7 @@ export interface AppSettings {
   whisperApiUrl: string;
   whisperApiKey: string;
   whisperModel: string;
-  localWhisperModel: 'tiny' | 'base';
+  localWhisperModel: 'tiny' | 'base' | 'small';
   audioCaptureEngine: AudioCaptureEngine;
   movieGlossary: string; // Custom character/term rules applied across web movies
   subtitleMode: SubtitleDisplayMode;
@@ -164,13 +164,15 @@ export interface ElectronBridgeAPI {
     text: string;
     sourceLang: string;
     targetLang: string;
+    prevContextLine?: string;
   }) => Promise<{ translatedText: string; detectedLang?: string }>;
   transcribeLocalAudio: (payload: {
     samples: Float32Array;
     language: string;
-    modelSize: 'tiny' | 'base';
-  }) => Promise<{ text: string }>;
-  warmupLocalWhisper: (payload: { modelSize: 'tiny' | 'base' }) => Promise<{ ready: boolean }>;
+    modelSize: 'tiny' | 'base' | 'small';
+  }) => Promise<{ text: string; detectedLang?: string; confidence?: number }>;
+  warmupLocalWhisper: (payload: { modelSize: 'tiny' | 'base' | 'small' }) => Promise<{ ready: boolean }>;
+  resetDetectedLanguage: () => Promise<{ ok: boolean }>;
   fetchSubtitle: (url: string) => Promise<{ text: string; contentType: string }>;
   getWebviewPreload: () => Promise<string>;
   setPopupBlocker: (enabled: boolean) => Promise<boolean>;

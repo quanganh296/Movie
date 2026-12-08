@@ -417,30 +417,41 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
             <div className="space-y-1.5 pt-1">
               <label className="block text-[11px] text-emerald-300 font-semibold">
-                Mô hình Whisper miễn phí trên PC (chỉ tải 1 lần, không cần API):
+                Mô hình Whisper miễn phí trên PC (INT8 tăng tốc — chỉ tải 1 lần, không cần API):
               </label>
-              <div className="grid grid-cols-2 gap-1.5">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
                 <button
                   type="button"
                   onClick={() => onUpdateSettings({ localWhisperModel: 'tiny' })}
                   className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-bold cursor-pointer ${
-                    (settings.localWhisperModel || 'tiny') === 'tiny'
+                    settings.localWhisperModel === 'tiny'
                       ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-200'
                       : 'bg-white/5 border-white/10 text-slate-300'
                   }`}
                 >
-                  Tiny (Siêu nhanh ~45MB)
+                  ⚡ Tiny (~40MB)
                 </button>
                 <button
                   type="button"
                   onClick={() => onUpdateSettings({ localWhisperModel: 'base' })}
                   className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-bold cursor-pointer ${
-                    settings.localWhisperModel === 'base'
+                    (settings.localWhisperModel || 'base') === 'base'
                       ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-200'
                       : 'bg-white/5 border-white/10 text-slate-300'
                   }`}
                 >
-                  Base (Chuẩn hơn ~85MB)
+                  🎯 Base (~75MB)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onUpdateSettings({ localWhisperModel: 'small' })}
+                  className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-bold cursor-pointer ${
+                    settings.localWhisperModel === 'small'
+                      ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-200'
+                      : 'bg-white/5 border-white/10 text-slate-300'
+                  }`}
+                >
+                  ⭐ Small Nhật/Trung (~240MB)
                 </button>
               </div>
             </div>
