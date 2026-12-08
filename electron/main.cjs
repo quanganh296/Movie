@@ -160,6 +160,62 @@ function callWhisperWorker(type, payload) {
   });
 }
 
+// Dedicated background Screen Subtitle OCR worker process (keeps video & 60fps UI completely smooth!)
+let ocrWorker = null;
+let ocrReqSeq = 0;
+const ocrPending = new Map();
+
+function ensureOcrWorker() {
+  if (ocrWorker) return ocrWorker;
+  const workerPath = path.join(__dirname, 'ocr-worker.cjs');
+  const child = utilityProcess.fork(workerPath, [], {
+    env: {
+      ...process.env,
+      CINEFLOW_OCR_CACHE: path.join(localUserDataDir, 'ocr-models'),
+      TEMP: localTempDir,
+      TMP: localTempDir,
+    },
+  });
+
+  child.on('message', (msg) => {
+    if (!msg) return;
+    if (msg.type === 'progress') {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('cineflow:ocr-progress', msg.payload);
+      }
+      return;
+    }
+    const pending = ocrPending.get(msg.id);
+    if (!pending) return;
+    ocrPending.delete(msg.id);
+    if (msg.type === 'error') {
+      pending.reject(new Error(msg.error || 'OCR worker error'));
+    } else {
+      pending.resolve(msg.payload);
+    }
+  });
+
+  child.on('exit', () => {
+    ocrWorker = null;
+    for (const [, p] of ocrPending.entries()) {
+      p.reject(new Error('OCR worker exited'));
+    }
+    ocrPending.clear();
+  });
+
+  ocrWorker = child;
+  return child;
+}
+
+function callOcrWorker(type, payload) {
+  const child = ensureOcrWorker();
+  const id = ++ocrReqSeq;
+  return new Promise((resolve, reject) => {
+    ocrPending.set(id, { resolve, reject });
+    child.postMessage({ id, type, payload });
+  });
+}
+
 async function fetchWithTimeout(url, options = {}, timeoutMs = 2800) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -680,6 +736,57 @@ ipcMain.handle('cineflow:reset-detected-lang', async () => {
   return { ok: true };
 });
 
+ipcMain.handle('cineflow:capture-ocr-region', async (_event, { rect, language, force, returnImageBase64 }) => {
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized()) {
+    return { text: '', unchanged: true, confidence: 0 };
+  }
+  const [winW, winH] = mainWindow.getContentSize();
+  const x = Math.max(0, Math.min(winW - 20, Math.round(Number(rect?.x) || 0)));
+  const y = Math.max(0, Math.min(winH - 20, Math.round(Number(rect?.y) || 0)));
+  const width = Math.max(20, Math.min(winW - x, Math.round(Number(rect?.width) || 200)));
+  const height = Math.max(20, Math.min(winH - y, Math.round(Number(rect?.height) || 80)));
+
+  const nativeImg = await mainWindow.webContents.capturePage({ x, y, width, height });
+  if (!nativeImg || nativeImg.isEmpty()) {
+    return { text: '', unchanged: true, confidence: 0 };
+  }
+
+  const pngBuffer = nativeImg.toPNG();
+
+  // If caller wants Gemini Vision 1-shot OCR, still run fast pixel-diff gate first so unchanged frames cost 0 API calls!
+  if (returnImageBase64) {
+    const diffRes = await callOcrWorker('recognize', {
+      pngBuffer,
+      language,
+      force: Boolean(force),
+      diffOnly: true,
+    });
+    if (diffRes?.unchanged) {
+      return { text: '', unchanged: true, confidence: 0 };
+    }
+    const jpegBase64 = nativeImg.toJPEG(85).toString('base64');
+    return { text: '', unchanged: false, confidence: 0, imageBase64: jpegBase64 };
+  }
+
+  return callOcrWorker('recognize', {
+    pngBuffer,
+    language: language || 'auto',
+    force: Boolean(force),
+    diffOnly: false,
+  });
+});
+
+ipcMain.handle('cineflow:warmup-ocr', async (_event, { language }) => {
+  return callOcrWorker('warmup', { language: language || 'auto' });
+});
+
+ipcMain.handle('cineflow:reset-ocr-state', async () => {
+  if (ocrWorker) {
+    return callOcrWorker('reset', {});
+  }
+  return { ok: true };
+});
+
 ipcMain.handle('cineflow:fetch-subtitle', async (_event, url) => {
   if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) {
     throw new Error('URL phụ đề không hợp lệ');
@@ -764,6 +871,14 @@ app.on('window-all-closed', () => {
       // ignore
     }
     whisperWorker = null;
+  }
+  if (ocrWorker) {
+    try {
+      ocrWorker.kill();
+    } catch {
+      // ignore
+    }
+    ocrWorker = null;
   }
   if (process.platform !== 'darwin') app.quit();
 });

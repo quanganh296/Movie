@@ -157,6 +157,19 @@ export interface LocalWhisperProgress {
   modelId: string;
 }
 
+export interface OcrBoxRatio {
+  left: number;   // 0..1
+  top: number;    // 0..1
+  width: number;  // 0..1
+  height: number; // 0..1
+}
+
+export interface OcrProgress {
+  status: string;
+  progress: number;
+  lang: string;
+}
+
 export interface ElectronBridgeAPI {
   isElectron: boolean;
   platform: string;
@@ -173,6 +186,20 @@ export interface ElectronBridgeAPI {
   }) => Promise<{ text: string; detectedLang?: string; confidence?: number }>;
   warmupLocalWhisper: (payload: { modelSize: 'tiny' | 'base' | 'small' }) => Promise<{ ready: boolean }>;
   resetDetectedLanguage: () => Promise<{ ok: boolean }>;
+  captureAndOcrRegion: (payload: {
+    rect: { x: number; y: number; width: number; height: number };
+    language: string;
+    force?: boolean;
+    returnImageBase64?: boolean;
+  }) => Promise<{
+    text: string;
+    detectedLang?: string;
+    confidence?: number;
+    unchanged?: boolean;
+    imageBase64?: string;
+  }>;
+  warmupOcr: (payload: { language: string }) => Promise<{ ready: boolean }>;
+  resetOcrState: () => Promise<{ ok: boolean }>;
   fetchSubtitle: (url: string) => Promise<{ text: string; contentType: string }>;
   getWebviewPreload: () => Promise<string>;
   setPopupBlocker: (enabled: boolean) => Promise<boolean>;
@@ -183,6 +210,7 @@ export interface ElectronBridgeAPI {
   onSubtitleTrackDetected: (callback: (track: DetectedSubtitleTrack) => void) => () => void;
   onPopupBlocked: (callback: (info: { url: string }) => void) => () => void;
   onLocalWhisperProgress: (callback: (info: LocalWhisperProgress) => void) => () => void;
+  onOcrProgress: (callback: (info: OcrProgress) => void) => () => void;
 }
 
 export interface AndroidSpeechBridge {
@@ -209,6 +237,28 @@ export interface AndroidTranslateBridge {
   ) => void;
 }
 
+export interface AndroidScreenOcrBridge {
+  isAvailable: () => boolean;
+  setOverlayBox: (
+    visible: boolean,
+    leftRatio: number,
+    topRatio: number,
+    widthRatio: number,
+    heightRatio: number
+  ) => void;
+  reset: () => void;
+  scanRegion: (
+    reqId: string,
+    leftRatio: number,
+    topRatio: number,
+    widthRatio: number,
+    heightRatio: number,
+    language: string,
+    force: boolean,
+    returnImageBase64: boolean
+  ) => void;
+}
+
 export interface AndroidBrowserBridge {
   isAvailable: () => boolean;
   loadUrl: (url: string) => void;
@@ -229,6 +279,7 @@ declare global {
     AndroidSpeech?: AndroidSpeechBridge;
     AndroidAudioCapture?: AndroidAudioCaptureBridge;
     AndroidTranslate?: AndroidTranslateBridge;
+    AndroidScreenOcr?: AndroidScreenOcrBridge;
     AndroidBrowser?: AndroidBrowserBridge;
   }
 }

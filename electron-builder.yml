@@ -20,6 +20,8 @@ asarUnpack:
   - "node_modules/@huggingface/transformers/**"
   - "node_modules/sharp/**"
   - "node_modules/@img/**"
+  - "node_modules/tesseract.js/**"
+  - "node_modules/tesseract.js-core/**"
 win:
   signAndEditExecutable: false
   artifactName: CineFlow-Portable-Win64-${version}.${ext}

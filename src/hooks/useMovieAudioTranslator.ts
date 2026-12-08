@@ -694,7 +694,8 @@ export function useMovieAudioTranslator({
         const audioCtx = new AudioCtx();
         const source = audioCtx.createMediaStreamSource(stream);
 
-        // Vocal clarity chain for Whisper: strip booming battle bass (<110Hz) & lift human voice presence (+3.5dB @ 2.4kHz)
+        // Vocal clarity chain for Whisper: strip booming battle bass (<110Hz), lift voice (+3dB @ 2.4kHz),
+        // and apply soft DynamicsCompressor so loud shouted anime lines NEVER clip!
         const highPassFilter = audioCtx.createBiquadFilter();
         highPassFilter.type = 'highpass';
         highPassFilter.frequency.value = 110;
@@ -704,10 +705,18 @@ export function useMovieAudioTranslator({
         vocalPresenceFilter.type = 'peaking';
         vocalPresenceFilter.frequency.value = 2400;
         vocalPresenceFilter.Q.value = 1.0;
-        vocalPresenceFilter.gain.value = 3.5;
+        vocalPresenceFilter.gain.value = 3.0;
+
+        const vocalCompressor = audioCtx.createDynamicsCompressor();
+        vocalCompressor.threshold.value = -18;
+        vocalCompressor.knee.value = 12;
+        vocalCompressor.ratio.value = 4;
+        vocalCompressor.attack.value = 0.003;
+        vocalCompressor.release.value = 0.15;
 
         source.connect(highPassFilter);
         highPassFilter.connect(vocalPresenceFilter);
+        vocalPresenceFilter.connect(vocalCompressor);
 
         // Parallel voiceband (300Hz-3400Hz) analyzer for accurate dialogue pause detection over loud movie/anime BGM
         const voiceFilter = audioCtx.createBiquadFilter();
@@ -718,7 +727,7 @@ export function useMovieAudioTranslator({
         const voiceAnalyser = audioCtx.createAnalyser();
         voiceAnalyser.fftSize = 1024;
         const voiceTimeData = new Float32Array(voiceAnalyser.fftSize);
-        vocalPresenceFilter.connect(voiceFilter);
+        vocalCompressor.connect(voiceFilter);
         voiceFilter.connect(voiceAnalyser);
 
         // Lightweight 4096-sample buffer (~11 callbacks/sec, zero UI pressure!) fed by vocal-enhanced audio
@@ -914,7 +923,7 @@ export function useMovieAudioTranslator({
 
         const silentGain = audioCtx.createGain();
         silentGain.gain.value = 0;
-        vocalPresenceFilter.connect(processor);
+        vocalCompressor.connect(processor);
         processor.connect(silentGain);
         silentGain.connect(audioCtx.destination);
 

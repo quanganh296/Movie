@@ -31,6 +31,7 @@ import type {
 import { SiteListPanel } from './SiteListPanel';
 import { BottomDialogueTranslator } from './BottomDialogueTranslator';
 import { useMovieAudioTranslator } from '../../hooks/useMovieAudioTranslator';
+import { useVideoScreenOcr } from '../../hooks/useVideoScreenOcr';
 import {
   createId,
   extractYouTubeId,
@@ -141,12 +142,19 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
   const [liveHistory, setLiveHistory] = useState<DialogueLine[]>([]);
 
   // Refs for webview, native Android slot, split drag, HLS direct video, and async callbacks
+  const topStageRef = useRef<HTMLDivElement>(null);
   const webviewContainerRef = useRef<HTMLDivElement>(null);
   const androidSlotRef = useRef<HTMLDivElement>(null);
   const webviewElRef = useRef<any>(null);
   const splitStageRef = useRef<HTMLDivElement>(null);
   const directVideoRef = useRef<HTMLVideoElement>(null);
   const [hasInnerModal, setHasInnerModal] = useState(false);
+  const [ocrDragState, setOcrDragState] = useState<{
+    kind: 'move' | 'resize';
+    startX: number;
+    startY: number;
+    origBox: { left: number; top: number; width: number; height: number };
+  } | null>(null);
   const settingsRef = useRef(settings);
   const videoStateRef = useRef(videoState);
   const liveHistoryRef = useRef(liveHistory);
@@ -156,6 +164,7 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
   const captionDebounceRef = useRef<number | null>(null);
   const translatingScriptIdsRef = useRef<Set<string>>(new Set());
   const audioListeningRef = useRef<boolean>(false);
+  const ocrScanningRef = useRef<boolean>(false);
 
   settingsRef.current = settings;
   videoStateRef.current = videoState;
@@ -318,7 +327,7 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
     (rawText: string, timeSec: number, source: string) => {
       // When user is actively listening to original movie audio (e.g. overriding bad Vietsub on a movie site),
       // ignore noisy web DOM captions unless the user manually highlighted text!
-      if (audioListeningRef.current && source !== 'selected-text') {
+      if ((audioListeningRef.current || ocrScanningRef.current) && source !== 'selected-text') {
         return;
       }
       const cleaned = rawText.trim();
@@ -454,6 +463,82 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
     },
   });
   audioListeningRef.current = audio.isListening;
+
+  // Real-Time Video Screen Subtitle OCR (PC Electron capturePage+Tesseract / Android PixelCopy+ML Kit / Gemini Vision)
+  const screenOcr = useVideoScreenOcr({
+    stageRef: topStageRef,
+    settings,
+    movieTitle: videoState.title || pageTitle,
+    getCurrentTime: () => videoStateRef.current.currentTime,
+    getRecentHistory: () =>
+      liveHistoryRef.current
+        .slice(0, 6)
+        .reverse()
+        .map((l) => ({
+          speaker: l.speaker,
+          originalText: l.originalText,
+          translatedText: l.translatedText,
+        })),
+    onLineCaptured: (line) => {
+      setLiveHistory((prev) => [line, ...prev].slice(0, 120));
+      setShowDialoguePane(true);
+    },
+    onLineUpdated: (lineId, patch) => {
+      setLiveHistory((prev) =>
+        prev.map((item) => (item.id === lineId ? { ...item, ...patch } : item))
+      );
+    },
+    onBeforeStart: () => {
+      // Automatically turn off Hardsub Mask blur so OCR sees crisp unblurred letters!
+      if (videoStateRef.current.hardsubMaskEnabled) {
+        if (isAndroidNativeBrowser && window.AndroidBrowser) {
+          window.AndroidBrowser.toggleHardsubMask(false);
+        } else if (isElectron && webviewElRef.current) {
+          try {
+            webviewElRef.current.send('cineflow:toggle-hardsub-mask', false);
+          } catch {
+            // ignore
+          }
+        }
+        setVideoState((prev) => ({ ...prev, hardsubMaskEnabled: false }));
+      }
+    },
+  });
+  ocrScanningRef.current = screenOcr.isScanning;
+
+  // Smooth PC drag/resize handler for the adjustable cyan subtitle OCR scan box
+  useEffect(() => {
+    if (!ocrDragState) return;
+    const onMove = (ev: MouseEvent) => {
+      const stage = topStageRef.current;
+      if (!stage) return;
+      const r = stage.getBoundingClientRect();
+      if (r.width < 40 || r.height < 40) return;
+      const dx = (ev.clientX - ocrDragState.startX) / r.width;
+      const dy = (ev.clientY - ocrDragState.startY) / r.height;
+      const orig = ocrDragState.origBox;
+      if (ocrDragState.kind === 'move') {
+        screenOcr.setBox({
+          ...orig,
+          left: orig.left + dx,
+          top: orig.top + dy,
+        });
+      } else {
+        screenOcr.setBox({
+          ...orig,
+          width: orig.width + dx,
+          height: orig.height + dy,
+        });
+      }
+    };
+    const onUp = () => setOcrDragState(null);
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [ocrDragState, screenOcr.setBox]);
 
   // Mount native Electron <webview> cleanly with preload bridge
   useEffect(() => {
@@ -1240,6 +1325,7 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
         <div ref={splitStageRef} className="flex-1 min-h-0 flex flex-col relative overflow-hidden">
           {/* TOP PANE: MOVIE SCREEN / STREAMING WEBSITE */}
           <div
+            ref={topStageRef}
             className={`relative bg-black w-full min-h-0 overflow-hidden ${
               isDraggingSplit ? '' : 'transition-[height] duration-200 ease-out'
             }`}
@@ -1283,8 +1369,81 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
               />
             )}
 
-            {/* Shield overlay during split resize drag so webview/iframe never steals mousemove */}
-            {isDraggingSplit && <div className="absolute inset-0 z-30 cursor-row-resize" />}
+            {/* PC Interactive Draggable/Resizable Subtitle OCR Scan Box (center is click-through so video stays playable!) */}
+            {isElectron && screenOcr.isScanning && (
+              <div
+                className="absolute z-20 pointer-events-none border-2 border-dashed border-cyan-400/90 bg-cyan-400/[0.05] rounded-lg shadow-[0_0_0_1px_rgba(0,0,0,0.45)]"
+                style={{
+                  left: `${screenOcr.box.left * 100}%`,
+                  top: `${screenOcr.box.top * 100}%`,
+                  width: `${screenOcr.box.width * 100}%`,
+                  height: `${screenOcr.box.height * 100}%`,
+                }}
+              >
+                {/* Floating mini drag bar above the subtitle strip */}
+                <div
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setOcrDragState({
+                      kind: 'move',
+                      startX: e.clientX,
+                      startY: e.clientY,
+                      origBox: { ...screenOcr.box },
+                    });
+                  }}
+                  className="pointer-events-auto absolute -top-6 left-0 flex items-center gap-1.5 px-2 py-0.5 rounded-t-md bg-cyan-500 text-slate-950 text-[10px] font-extrabold cursor-move select-none shadow-md"
+                  title="Kéo thanh này để đặt khung quét chữ đúng lên dòng phụ đề trong video"
+                >
+                  <span>✥ Khung quét chữ</span>
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={screenOcr.scanNow}
+                    className="px-1.5 py-0.2 rounded bg-slate-950/20 hover:bg-slate-950/35 text-slate-950 cursor-pointer"
+                  >
+                    Quét
+                  </button>
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={screenOcr.stop}
+                    className="px-1 rounded bg-slate-950/20 hover:bg-rose-600 hover:text-white cursor-pointer"
+                  >
+                    ✕
+                  </button>
+                </div>
+
+                {/* Bottom-right corner resize handle */}
+                <div
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setOcrDragState({
+                      kind: 'resize',
+                      startX: e.clientX,
+                      startY: e.clientY,
+                      origBox: { ...screenOcr.box },
+                    });
+                  }}
+                  className="pointer-events-auto absolute -bottom-1.5 -right-1.5 w-4 h-4 rounded-sm bg-cyan-400 border border-slate-950 cursor-nwse-resize shadow"
+                  title="Kéo góc này để chỉnh rộng/cao khung quét chữ"
+                />
+              </div>
+            )}
+
+            {/* Shield overlay during split resize or OCR box drag so webview/iframe never steals mousemove */}
+            {(isDraggingSplit || Boolean(ocrDragState)) && (
+              <div
+                className={`absolute inset-0 z-30 ${
+                  isDraggingSplit
+                    ? 'cursor-row-resize'
+                    : ocrDragState?.kind === 'resize'
+                      ? 'cursor-nwse-resize'
+                      : 'cursor-move'
+                }`}
+              />
+            )}
           </div>
 
           {/* DRAGGABLE RESIZE BAR */}
@@ -1370,6 +1529,7 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
                 onLoadDetectedTrack={handleLoadDetectedTrack}
                 loadingTrackUrl={loadingTrackUrl}
                 audio={audio}
+                screenOcr={screenOcr}
                 onOpenSettings={onOpenSettings}
                 onModalVisibilityChange={setHasInnerModal}
               />

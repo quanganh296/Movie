@@ -856,6 +856,72 @@ Chỉ trả về JSON hợp lệ:
   );
 }
 
+/**
+ * Optional Gemini Vision 1-shot Screen Subtitle OCR + Cinema Translation
+ * (Used only when user configured Gemini API key & Gemini translation engine)
+ */
+export async function ocrAndTranslateImageWithGemini(
+  jpegBase64: string,
+  settings: AppSettings,
+  ctx?: ContextualTranslationContext
+): Promise<AudioTranscribeTranslateResult | null> {
+  if (!settings.geminiApiKey.trim()) return null;
+
+  const targetName = getLangName(settings.targetLang);
+  const styleRule = getStyleRule(settings.translationStyle);
+  const contextBlock = formatContextPrompt(ctx, settings);
+  const langHint = settings.liveCaptionLang || 'auto';
+
+  const prompt = `Đây là ảnh cắt vùng phụ đề từ màn hình phim đang chiếu (ngôn ngữ gợi ý: ${langHint}).
+1. Đọc CHÍNH XÁC toàn bộ dòng chữ phụ đề lời thoại xuất hiện trong ảnh (bỏ qua logo góc màn hình, watermark, nút điều khiển; nếu trong ảnh KHÔNG có chữ phụ đề rõ ràng hãy trả về originalText rỗng "").
+2. Dịch câu phụ đề đó sang ${targetName} tự nhiên, chuẩn điện ảnh nhất.
+Phong cách dịch: ${styleRule}
+${contextBlock ? `\n${contextBlock}\n` : ''}
+Chỉ trả về JSON hợp lệ:
+{"originalText": "...", "translatedText": "...", "detectedLang": "ja|zh-CN|ko|en|vi|...", "note": ""}`;
+
+  const res = await callGeminiJson<{
+    originalText?: string;
+    translatedText?: string;
+    detectedLang?: string;
+    note?: string;
+  }>(
+    [
+      {
+        inlineData: {
+          mimeType: 'image/jpeg',
+          data: jpegBase64,
+        },
+      },
+      { text: prompt },
+    ],
+    settings,
+    {}
+  );
+
+  const originalText = String(res?.originalText || '').trim();
+  if (!originalText) return null;
+
+  let translatedText = String(res?.translatedText || '').trim();
+  const detectedLang = detectLanguageFromText(originalText, res?.detectedLang || 'auto');
+
+  if (!translatedText) {
+    translatedText = await translateViaFreeEngines(
+      originalText,
+      detectedLang,
+      settings.targetLang
+    );
+  }
+
+  return {
+    originalText,
+    translatedText,
+    detectedLang,
+    note: res?.note?.trim() || undefined,
+    engineUsed: `Gemini Vision OCR (${settings.geminiModel})`,
+  };
+}
+
 async function translateBatchViaGemini(
   batch: DialogueLine[],
   characters: CharacterProfile[],

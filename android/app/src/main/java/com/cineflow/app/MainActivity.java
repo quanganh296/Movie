@@ -6,7 +6,13 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.DashPathEffect;
+import android.graphics.Paint;
+import android.graphics.Rect;
+import android.graphics.RectF;
 import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
@@ -14,6 +20,8 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Message;
+import android.util.Base64;
+import android.view.PixelCopy;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -28,9 +36,17 @@ import android.widget.FrameLayout;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
+import com.google.mlkit.vision.common.InputImage;
+import com.google.mlkit.vision.text.TextRecognition;
+import com.google.mlkit.vision.text.TextRecognizer;
+import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions;
+import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions;
+import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions;
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
@@ -57,12 +73,25 @@ public class MainActivity extends BridgeActivity {
 
     // Native top-level Movie WebView (eliminates iframe X-Frame-Options / ERR_BLOCKED_BY_RESPONSE & black video!)
     private WebView movieWebView;
+    private OcrOverlayView ocrOverlayView;
     private FrameLayout fullscreenContainer;
     private View customFullscreenView;
     private WebChromeClient.CustomViewCallback customViewCallback;
     private boolean movieWebViewVisible = false;
     private boolean blockPopups = true;
     private String currentMovieUrl = "";
+
+    // Native On-Device Screen Subtitle OCR (PixelCopy + Google ML Kit Japanese/Chinese/Korean/Latin)
+    private TextRecognizer mlkitLatin;
+    private TextRecognizer mlkitJapanese;
+    private TextRecognizer mlkitChinese;
+    private TextRecognizer mlkitKorean;
+    private byte[] prevOcrThumb;
+    private boolean ocrOverlayVisible = false;
+    private float ocrLeftRatio = 0.08f;
+    private float ocrTopRatio = 0.72f;
+    private float ocrWidthRatio = 0.84f;
+    private float ocrHeightRatio = 0.22f;
 
     @SuppressLint({"SetJavaScriptEnabled", "JavascriptInterface"})
     @Override
@@ -137,6 +166,7 @@ public class MainActivity extends BridgeActivity {
             capWebView.getSettings().setDomStorageEnabled(true);
             capWebView.addJavascriptInterface(new AndroidAudioCaptureBridge(), "AndroidAudioCapture");
             capWebView.addJavascriptInterface(new AndroidTranslateBridge(), "AndroidTranslate");
+            capWebView.addJavascriptInterface(new AndroidScreenOcrBridge(), "AndroidScreenOcr");
             capWebView.addJavascriptInterface(new AndroidBrowserBridge(), "AndroidBrowser");
         }
     }
@@ -330,6 +360,12 @@ public class MainActivity extends BridgeActivity {
         ViewGroup.MarginLayoutParams lp = new ViewGroup.MarginLayoutParams(1, 1);
         parent.addView(wv, lp);
         movieWebView = wv;
+
+        // Lightweight non-interactive dashed subtitle scan box overlay above movieWebView
+        OcrOverlayView overlay = new OcrOverlayView(this);
+        overlay.setVisibility(View.GONE);
+        parent.addView(overlay, new ViewGroup.MarginLayoutParams(1, 1));
+        ocrOverlayView = overlay;
     }
 
     private boolean isLikelyAdRedirect(String targetUrl, String currentUrl) {
@@ -491,6 +527,7 @@ public class MainActivity extends BridgeActivity {
                         movieWebView.bringToFront();
                     }
                 }
+                syncOcrOverlayBounds();
             });
         }
 
@@ -507,6 +544,7 @@ public class MainActivity extends BridgeActivity {
                         movieWebView.bringToFront();
                     }
                 }
+                syncOcrOverlayBounds();
             });
         }
 
@@ -852,6 +890,276 @@ public class MainActivity extends BridgeActivity {
     }
 
     // =========================================================================
+    // NATIVE ANDROID VIDEO SCREEN SUBTITLE OCR (PixelCopy + Google ML Kit CJK)
+    // =========================================================================
+
+    private static class OcrOverlayView extends View {
+        private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF rect = new RectF();
+
+        OcrOverlayView(Context ctx) {
+            super(ctx);
+            setClickable(false);
+            setFocusable(false);
+            float d = ctx.getResources().getDisplayMetrics().density;
+            borderPaint.setStyle(Paint.Style.STROKE);
+            borderPaint.setColor(0xE622D3EE); // bright cyan guide border
+            borderPaint.setStrokeWidth(2.2f * d);
+            borderPaint.setPathEffect(new DashPathEffect(new float[]{10f * d, 6f * d}, 0f));
+
+            fillPaint.setStyle(Paint.Style.FILL);
+            fillPaint.setColor(0x1622D3EE);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float pad = borderPaint.getStrokeWidth();
+            rect.set(pad, pad, getWidth() - pad, getHeight() - pad);
+            float r = 10f * getResources().getDisplayMetrics().density;
+            canvas.drawRoundRect(rect, r, r, fillPaint);
+            canvas.drawRoundRect(rect, r, r, borderPaint);
+        }
+    }
+
+    private void syncOcrOverlayBounds() {
+        if (ocrOverlayView == null || movieWebView == null) return;
+        if (!ocrOverlayVisible || !movieWebViewVisible || movieWebView.getVisibility() != View.VISIBLE) {
+            ocrOverlayView.setVisibility(View.GONE);
+            return;
+        }
+        ViewGroup.MarginLayoutParams wlp = (ViewGroup.MarginLayoutParams) movieWebView.getLayoutParams();
+        if (wlp == null || wlp.width < 20 || wlp.height < 20) {
+            ocrOverlayView.setVisibility(View.GONE);
+            return;
+        }
+        int left = wlp.leftMargin + Math.round(wlp.width * ocrLeftRatio);
+        int top = wlp.topMargin + Math.round(wlp.height * ocrTopRatio);
+        int w = Math.max(24, Math.round(wlp.width * ocrWidthRatio));
+        int h = Math.max(24, Math.round(wlp.height * ocrHeightRatio));
+
+        ViewGroup.MarginLayoutParams olp = (ViewGroup.MarginLayoutParams) ocrOverlayView.getLayoutParams();
+        if (olp.width != w || olp.height != h || olp.leftMargin != left || olp.topMargin != top) {
+            olp.width = w;
+            olp.height = h;
+            olp.leftMargin = left;
+            olp.topMargin = top;
+            ocrOverlayView.setLayoutParams(olp);
+        }
+        if (ocrOverlayView.getVisibility() != View.VISIBLE) {
+            ocrOverlayView.setVisibility(View.VISIBLE);
+        }
+        ocrOverlayView.bringToFront();
+    }
+
+    private TextRecognizer getMlKitRecognizer(String language) {
+        String low = language == null ? "auto" : language.toLowerCase().trim();
+        if (low.startsWith("zh")) {
+            if (mlkitChinese == null) {
+                mlkitChinese = TextRecognition.getClient(new ChineseTextRecognizerOptions.Builder().build());
+            }
+            return mlkitChinese;
+        }
+        if (low.startsWith("ko")) {
+            if (mlkitKorean == null) {
+                mlkitKorean = TextRecognition.getClient(new KoreanTextRecognizerOptions.Builder().build());
+            }
+            return mlkitKorean;
+        }
+        if (low.startsWith("ja") || "auto".equals(low) || low.isEmpty()) {
+            // Japanese recognizer accurately reads Japanese (Kanji/Hiragana/Katakana) AND Latin/English subtitles!
+            if (mlkitJapanese == null) {
+                mlkitJapanese = TextRecognition.getClient(new JapaneseTextRecognizerOptions.Builder().build());
+            }
+            return mlkitJapanese;
+        }
+        if (mlkitLatin == null) {
+            mlkitLatin = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
+        }
+        return mlkitLatin;
+    }
+
+    private boolean hasOcrBitmapChanged(Bitmap bmp, boolean force) {
+        Bitmap small = Bitmap.createScaledBitmap(bmp, 48, 12, false);
+        byte[] thumb = new byte[48 * 12];
+        int[] pixels = new int[48 * 12];
+        small.getPixels(pixels, 0, 48, 0, 0, 48, 12);
+        small.recycle();
+        for (int i = 0; i < pixels.length; i++) {
+            int p = pixels[i];
+            int r = (p >> 16) & 0xFF;
+            int g = (p >> 8) & 0xFF;
+            int b = p & 0xFF;
+            thumb[i] = (byte) ((r * 30 + g * 59 + b * 11) / 100);
+        }
+        if (force || prevOcrThumb == null || prevOcrThumb.length != thumb.length) {
+            prevOcrThumb = thumb;
+            return true;
+        }
+        long diffSum = 0;
+        int strong = 0;
+        for (int i = 0; i < thumb.length; i++) {
+            int d = Math.abs((thumb[i] & 0xFF) - (prevOcrThumb[i] & 0xFF));
+            diffSum += d;
+            if (d >= 26) strong++;
+        }
+        double meanDiff = (double) diffSum / thumb.length;
+        double ratio = (double) strong / thumb.length;
+        if (meanDiff < 3.5 && ratio < 0.025) {
+            return false;
+        }
+        prevOcrThumb = thumb;
+        return true;
+    }
+
+    private String cleanMobileOcrText(String raw) {
+        if (raw == null) return "";
+        String s = raw.replaceAll("\\r?\\n+", " ").trim();
+        // Remove stray spaces between CJK characters
+        s = s.replaceAll("(?<=[\\u3040-\\u30FF\\u4E00-\\u9FFF\\uAC00-\\uD7AF])\\s+(?=[\\u3040-\\u30FF\\u4E00-\\u9FFF\\uAC00-\\uD7AF])", "");
+        s = s.replaceAll("\\s{2,}", " ").trim();
+        return s;
+    }
+
+    private void emitOcrResult(String reqId, String text, String detectedLang, boolean unchanged, String imageBase64, String error) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("id", reqId);
+            obj.put("text", text == null ? "" : text);
+            obj.put("detectedLang", detectedLang == null ? "auto" : detectedLang);
+            obj.put("unchanged", unchanged);
+            if (imageBase64 != null) obj.put("imageBase64", imageBase64);
+            if (error != null) obj.put("error", error);
+            emitEventToReact("cineflow-android-ocr", obj);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void runOcrOnCapturedBitmap(String reqId, Bitmap bmp, String language, boolean force, boolean returnImageBase64) {
+        if (bmp == null) {
+            emitOcrResult(reqId, "", "auto", true, null, null);
+            return;
+        }
+        if (!hasOcrBitmapChanged(bmp, force)) {
+            bmp.recycle();
+            emitOcrResult(reqId, "", "auto", true, null, null);
+            return;
+        }
+
+        if (returnImageBase64) {
+            try {
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                bmp.compress(Bitmap.CompressFormat.JPEG, 85, baos);
+                String b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+                emitOcrResult(reqId, "", "auto", false, b64, null);
+            } catch (Exception e) {
+                emitOcrResult(reqId, "", "auto", true, null, e.getMessage());
+            } finally {
+                bmp.recycle();
+            }
+            return;
+        }
+
+        try {
+            InputImage image = InputImage.fromBitmap(bmp, 0);
+            TextRecognizer recognizer = getMlKitRecognizer(language);
+            recognizer.process(image)
+                    .addOnSuccessListener(visionText -> {
+                        String cleaned = cleanMobileOcrText(visionText != null ? visionText.getText() : "");
+                        String lang = inferScriptSourceLang(cleaned, language);
+                        emitOcrResult(reqId, cleaned, lang, false, null, null);
+                        bmp.recycle();
+                    })
+                    .addOnFailureListener(e -> {
+                        emitOcrResult(reqId, "", "auto", false, null, e.getMessage());
+                        bmp.recycle();
+                    });
+        } catch (Exception e) {
+            bmp.recycle();
+            emitOcrResult(reqId, "", "auto", false, null, e.getMessage());
+        }
+    }
+
+    private class AndroidScreenOcrBridge {
+        @JavascriptInterface
+        public boolean isAvailable() {
+            return true;
+        }
+
+        @JavascriptInterface
+        public void setOverlayBox(boolean visible, float leftRatio, float topRatio, float widthRatio, float heightRatio) {
+            mainHandler.post(() -> {
+                ocrOverlayVisible = visible;
+                ocrLeftRatio = Math.max(0f, Math.min(0.85f, leftRatio));
+                ocrTopRatio = Math.max(0f, Math.min(0.88f, topRatio));
+                ocrWidthRatio = Math.max(0.12f, Math.min(1f - ocrLeftRatio, widthRatio));
+                ocrHeightRatio = Math.max(0.08f, Math.min(1f - ocrTopRatio, heightRatio));
+                syncOcrOverlayBounds();
+            });
+        }
+
+        @JavascriptInterface
+        public void reset() {
+            prevOcrThumb = null;
+        }
+
+        @JavascriptInterface
+        public void scanRegion(String reqId, float leftRatio, float topRatio, float widthRatio, float heightRatio,
+                               String language, boolean force, boolean returnImageBase64) {
+            mainHandler.post(() -> {
+                if (movieWebView == null || !movieWebViewVisible || movieWebView.getVisibility() != View.VISIBLE
+                        || movieWebView.getWidth() < 24 || movieWebView.getHeight() < 24) {
+                    emitOcrResult(reqId, "", "auto", true, null, null);
+                    return;
+                }
+
+                int[] loc = new int[2];
+                movieWebView.getLocationInWindow(loc);
+                int wvW = movieWebView.getWidth();
+                int wvH = movieWebView.getHeight();
+
+                int inset = Math.round(4f * getResources().getDisplayMetrics().density);
+                int cropX = Math.round(wvW * Math.max(0f, Math.min(0.9f, leftRatio))) + inset;
+                int cropY = Math.round(wvH * Math.max(0f, Math.min(0.9f, topRatio))) + inset;
+                int cropW = Math.max(24, Math.min(wvW - cropX, Math.round(wvW * Math.max(0.1f, widthRatio)) - inset * 2));
+                int cropH = Math.max(24, Math.min(wvH - cropY, Math.round(wvH * Math.max(0.08f, heightRatio)) - inset * 2));
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && getWindow() != null) {
+                    int winX = loc[0] + cropX;
+                    int winY = loc[1] + cropY;
+                    Rect srcRect = new Rect(winX, winY, winX + cropW, winY + cropH);
+                    Bitmap bmp = Bitmap.createBitmap(cropW, cropH, Bitmap.Config.ARGB_8888);
+                    try {
+                        PixelCopy.request(getWindow(), srcRect, bmp, copyResult -> {
+                            if (copyResult == PixelCopy.SUCCESS) {
+                                runOcrOnCapturedBitmap(reqId, bmp, language, force, returnImageBase64);
+                            } else {
+                                bmp.recycle();
+                                emitOcrResult(reqId, "", "auto", true, null, null);
+                            }
+                        }, mainHandler);
+                    } catch (Exception e) {
+                        bmp.recycle();
+                        emitOcrResult(reqId, "", "auto", true, null, e.getMessage());
+                    }
+                } else {
+                    try {
+                        Bitmap full = Bitmap.createBitmap(wvW, wvH, Bitmap.Config.ARGB_8888);
+                        Canvas c = new Canvas(full);
+                        movieWebView.draw(c);
+                        Bitmap cropped = Bitmap.createBitmap(full, cropX, cropY, cropW, cropH);
+                        full.recycle();
+                        runOcrOnCapturedBitmap(reqId, cropped, language, force, returnImageBase64);
+                    } catch (Exception e) {
+                        emitOcrResult(reqId, "", "auto", true, null, e.getMessage());
+                    }
+                }
+            });
+        }
+    }
+
+    // =========================================================================
     // ACTIVITY LIFECYCLE & PERMISSION / PROJECTION CALLBACKS
     // =========================================================================
 
@@ -899,6 +1207,10 @@ public class MainActivity extends BridgeActivity {
         stopAudioCaptureService();
         MovieAudioCaptureService.setListener(null);
         translateExecutor.shutdownNow();
+        if (mlkitLatin != null) { try { mlkitLatin.close(); } catch (Exception ignored) {} mlkitLatin = null; }
+        if (mlkitJapanese != null) { try { mlkitJapanese.close(); } catch (Exception ignored) {} mlkitJapanese = null; }
+        if (mlkitChinese != null) { try { mlkitChinese.close(); } catch (Exception ignored) {} mlkitChinese = null; }
+        if (mlkitKorean != null) { try { mlkitKorean.close(); } catch (Exception ignored) {} mlkitKorean = null; }
         if (movieWebView != null) {
             try {
                 movieWebView.stopLoading();
@@ -907,6 +1219,7 @@ public class MainActivity extends BridgeActivity {
             }
             movieWebView = null;
         }
+        ocrOverlayView = null;
         super.onDestroy();
     }
 }

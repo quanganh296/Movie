@@ -11,6 +11,7 @@ import {
   Mic,
   MicOff,
   RefreshCw,
+  ScanText,
   Send,
   Sparkles,
   Subtitles,
@@ -198,6 +199,22 @@ const DialogueHistoryRow = React.memo<DialogueHistoryRowProps>(
   )
 );
 
+interface ScreenOcrControllerLike {
+  isSupported: boolean;
+  isScanning: boolean;
+  isProcessingFrame: boolean;
+  ocrProgress: { status: string; progress: number; lang: string } | null;
+  detectedLang: string;
+  error: string | null;
+  clearError: () => void;
+  applyPreset: (preset: 'bottom' | 'lower-mid' | 'top' | 'wide') => void;
+  nudgeBox: (deltaTop: number, deltaHeight?: number) => void;
+  start: () => void;
+  stop: () => void;
+  toggle: () => void;
+  scanNow: () => void;
+}
+
 interface BottomDialogueTranslatorProps {
   movieTitle: string;
   currentTime: number;
@@ -227,6 +244,8 @@ interface BottomDialogueTranslatorProps {
   loadingTrackUrl: string | null;
   // Audio capture controller
   audio: AudioControllerLike;
+  // Video Screen Subtitle OCR controller
+  screenOcr?: ScreenOcrControllerLike;
   onOpenSettings?: () => void;
   onModalVisibilityChange?: (open: boolean) => void;
 }
@@ -255,6 +274,7 @@ export const BottomDialogueTranslator: React.FC<BottomDialogueTranslatorProps> =
   onLoadDetectedTrack,
   loadingTrackUrl,
   audio,
+  screenOcr,
   onOpenSettings,
   onModalVisibilityChange,
 }) => {
@@ -426,6 +446,22 @@ export const BottomDialogueTranslator: React.FC<BottomDialogueTranslatorProps> =
             </div>
           )}
 
+          {/* Video Screen Subtitle OCR Toggle Button (PC & Android Mobile) */}
+          {screenOcr?.isSupported && (
+            <button
+              onClick={screenOcr.toggle}
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-extrabold border transition cursor-pointer whitespace-nowrap ${
+                screenOcr.isScanning
+                  ? 'bg-cyan-500 text-slate-950 border-cyan-300 shadow-lg shadow-cyan-500/25'
+                  : 'bg-cyan-500/15 hover:bg-cyan-500/25 border-cyan-500/40 text-cyan-200'
+              }`}
+              title="Quét trực tiếp chữ phụ đề đang hiện trên màn hình video (Nhật/Trung/Hàn/Anh...) và tự động dịch sang Tiếng Việt"
+            >
+              <ScanText className="w-3.5 h-3.5" />
+              {screenOcr.isScanning ? 'Đang quét chữ' : 'Quét chữ video'}
+            </button>
+          )}
+
           {/* Audio/Spoken language */}
           <select
             value={settings.liveCaptionLang}
@@ -465,7 +501,7 @@ export const BottomDialogueTranslator: React.FC<BottomDialogueTranslatorProps> =
               title="Độ chuẩn nhận diện giọng nói miễn phí (Tiny siêu tốc ~60MB, Base cân bằng ~130MB, Small chuẩn nhất cho Nhật/Trung)"
             >
               <option value="tiny" className="bg-slate-950 text-white">
-                ⚡ Siêu tốc (Tiny)
+                ⚡ Siêu tốc (Tiny - Anh/Nhẹ)
               </option>
               <option value="base" className="bg-slate-950 text-white">
                 🎯 Cân bằng (Base)
@@ -652,6 +688,84 @@ export const BottomDialogueTranslator: React.FC<BottomDialogueTranslatorProps> =
         </div>
       )}
 
+      {/* ACTIVE SCREEN OCR SCAN BOX CONTROL BAR (PC & ANDROID MOBILE) */}
+      {screenOcr?.isScanning && (
+        <div className="cf-slide-down px-3 py-1.5 bg-cyan-500/12 border-b border-cyan-500/30 text-cyan-100 text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <span className="flex items-center gap-1.5 font-semibold">
+            {screenOcr.isProcessingFrame ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-300 shrink-0" />
+            ) : (
+              <ScanText className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+            )}
+            <span>
+              Đang quét chữ trong khung xanh trên video
+              {screenOcr.ocrProgress && screenOcr.ocrProgress.status !== 'ready'
+                ? ` • Tải gói chữ (${screenOcr.ocrProgress.progress}%)`
+                : ''}
+            </span>
+          </span>
+          <div className="flex items-center gap-1 flex-wrap">
+            <button
+              type="button"
+              onClick={() => screenOcr.nudgeBox(-0.06, 0)}
+              className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[10px] font-bold cursor-pointer"
+              title="Đẩy khung quét lên cao hơn"
+            >
+              ▲ Lên
+            </button>
+            <button
+              type="button"
+              onClick={() => screenOcr.nudgeBox(0.06, 0)}
+              className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[10px] font-bold cursor-pointer"
+              title="Hạ khung quét xuống thấp hơn"
+            >
+              ▼ Xuống
+            </button>
+            <button
+              type="button"
+              onClick={() => screenOcr.nudgeBox(-0.02, 0.05)}
+              className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[10px] font-bold cursor-pointer"
+              title="Mở rộng chiều cao khung quét"
+            >
+              + Cao
+            </button>
+            <button
+              type="button"
+              onClick={() => screenOcr.nudgeBox(0.02, -0.05)}
+              className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[10px] font-bold cursor-pointer"
+              title="Thu gọn chiều cao khung quét"
+            >
+              - Gọn
+            </button>
+            <button
+              type="button"
+              onClick={() => screenOcr.applyPreset('bottom')}
+              className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[10px] font-bold cursor-pointer"
+              title="Đặt lại khung quét ở đáy video"
+            >
+              Mặc định
+            </button>
+            <button
+              type="button"
+              onClick={screenOcr.scanNow}
+              className="px-2 py-0.5 rounded bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-[10px] font-extrabold cursor-pointer"
+            >
+              Quét ngay
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* SCREEN OCR ERROR BANNER */}
+      {screenOcr?.error && (
+        <div className="px-3 py-1.5 bg-rose-500/15 border-b border-rose-500/30 text-rose-200 text-[11px] flex items-center justify-between gap-2 shrink-0">
+          <span className="truncate">{screenOcr.error}</span>
+          <button onClick={screenOcr.clearError} className="text-rose-300 hover:text-white cursor-pointer">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* FIRST-TIME LOCAL WHISPER MODEL DOWNLOAD PROGRESS (100% FREE, CACHED ONCE) */}
       {audio.modelProgress && audio.modelProgress.status !== 'ready' && (
         <div className="px-3 py-1.5 bg-sky-500/15 border-b border-sky-500/30 text-sky-200 text-[11px] flex items-center justify-between gap-3 shrink-0">
@@ -715,9 +829,11 @@ export const BottomDialogueTranslator: React.FC<BottomDialogueTranslatorProps> =
               <Volume2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
               {isScriptMode
                 ? `Đang đồng bộ: ${scriptLabel} • ${formatDuration(effectiveTime)}`
-                : audio.isListening
-                  ? audio.statusLabel
-                  : 'Tự động bắt phụ đề từ màn hình phim (YouTube CC, Web Sub, Audio)'}
+                : screenOcr?.isScanning
+                  ? 'Đang tự động quét chữ phụ đề trên màn hình video & dịch tức thì...'
+                  : audio.isListening
+                    ? audio.statusLabel
+                    : 'Tự động bắt phụ đề từ màn hình phim (YouTube CC, Quét chữ video, Audio)'}
             </span>
             <span
               className={`px-2 py-0.5 rounded-full font-bold shrink-0 ${

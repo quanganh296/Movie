@@ -398,8 +398,8 @@ async function runSinglePassWhisper(asr, float32, requestedLangCode) {
       max_new_tokens: 64,
       num_beams: 1,
       do_sample: false,
-      no_repeat_ngram_size: 3,
-      repetition_penalty: 1.15,
+      no_repeat_ngram_size: 4,
+      repetition_penalty: 1.0,
     });
 
     const decodedArr = tok.batch_decode(outIds, { skip_special_tokens: true });

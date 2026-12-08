@@ -7,6 +7,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   transcribeLocalAudio: (payload) => ipcRenderer.invoke('cineflow:transcribe-local', payload),
   warmupLocalWhisper: (payload) => ipcRenderer.invoke('cineflow:warmup-local-whisper', payload),
   resetDetectedLanguage: () => ipcRenderer.invoke('cineflow:reset-detected-lang'),
+  captureAndOcrRegion: (payload) => ipcRenderer.invoke('cineflow:capture-ocr-region', payload),
+  warmupOcr: (payload) => ipcRenderer.invoke('cineflow:warmup-ocr', payload),
+  resetOcrState: () => ipcRenderer.invoke('cineflow:reset-ocr-state'),
   fetchSubtitle: (url) => ipcRenderer.invoke('cineflow:fetch-subtitle', url),
   getWebviewPreload: () => ipcRenderer.invoke('cineflow:get-webview-preload'),
   setPopupBlocker: (enabled) => ipcRenderer.invoke('cineflow:set-popup-blocker', enabled),
@@ -28,5 +31,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
     const handler = (_event, data) => callback(data);
     ipcRenderer.on('cineflow:local-whisper-progress', handler);
     return () => ipcRenderer.removeListener('cineflow:local-whisper-progress', handler);
+  },
+  onOcrProgress: (callback) => {
+    const handler = (_event, data) => callback(data);
+    ipcRenderer.on('cineflow:ocr-progress', handler);
+    return () => ipcRenderer.removeListener('cineflow:ocr-progress', handler);
   },
 });
