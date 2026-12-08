@@ -227,6 +227,7 @@ interface BottomDialogueTranslatorProps {
   // Audio capture controller
   audio: AudioControllerLike;
   onOpenSettings?: () => void;
+  onModalVisibilityChange?: (open: boolean) => void;
 }
 
 export const BottomDialogueTranslator: React.FC<BottomDialogueTranslatorProps> = ({
@@ -254,6 +255,7 @@ export const BottomDialogueTranslator: React.FC<BottomDialogueTranslatorProps> =
   loadingTrackUrl,
   audio,
   onOpenSettings,
+  onModalVisibilityChange,
 }) => {
   const [quickInput, setQuickInput] = useState('');
   const [showGlossaryPopover, setShowGlossaryPopover] = useState(false);
@@ -269,6 +271,10 @@ export const BottomDialogueTranslator: React.FC<BottomDialogueTranslatorProps> =
   useEffect(() => {
     setGlossaryDraft(settings.movieGlossary || '');
   }, [settings.movieGlossary]);
+
+  useEffect(() => {
+    onModalVisibilityChange?.(Boolean(refiningLine));
+  }, [refiningLine, onModalVisibilityChange]);
 
   const effectiveTime = Math.max(0, currentTime + subtitleOffset);
 

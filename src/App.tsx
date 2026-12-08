@@ -89,6 +89,8 @@ export const App: React.FC = () => {
         {/* Keep WebMovieWorkspace mounted so switching to Settings/Playlists preserves the playing web movie & translated dialogue history */}
         <div className={isWebMovieTab ? 'h-full cf-view-enter' : 'hidden'}>
           <WebMovieWorkspace
+            isVisibleTab={isWebMovieTab}
+            hasExternalModal={showAddMovieModal || showAddAppModal}
             sites={state.apps}
             selectedSiteId={state.openedAppId}
             settings={state.settings}

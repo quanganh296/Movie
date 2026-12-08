@@ -191,9 +191,24 @@ export interface AndroidSpeechBridge {
   stop: () => void;
 }
 
+export interface AndroidBrowserBridge {
+  isAvailable: () => boolean;
+  loadUrl: (url: string) => void;
+  setBounds: (x: number, y: number, width: number, height: number) => void;
+  setVisible: (visible: boolean) => void;
+  goBack: () => void;
+  goForward: () => void;
+  reload: () => void;
+  setPopupBlocker: (enabled: boolean) => void;
+  toggleCinemaFocus: (enabled: boolean) => void;
+  toggleHardsubMask: (enabled: boolean) => void;
+  seekVideo: (sec: number) => void;
+}
+
 declare global {
   interface Window {
     electronAPI?: ElectronBridgeAPI;
     AndroidSpeech?: AndroidSpeechBridge;
+    AndroidBrowser?: AndroidBrowserBridge;
   }
 }

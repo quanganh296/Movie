@@ -8,9 +8,11 @@
 
 | Nền tảng | Tệp tải về | Ghi chú |
 | :--- | :--- | :--- |
-| **PC Windows (Bộ cài `.exe`)** | **[CineFlow-Setup-1.0.3.exe](https://github.com/quanganh296/Movie/releases/latest/download/CineFlow-Setup-1.0.3.exe)** | Cài vào thư mục bạn chọn (VD: ổ D), dữ liệu lưu ngay cạnh app |
-| **PC Windows (Portable `.zip`)** | **[CineFlow-Portable-Win64-1.0.3.zip](https://github.com/quanganh296/Movie/releases/latest/download/CineFlow-Portable-Win64-1.0.3.zip)** | Giải nén ở ổ D rồi mở `CineFlow.exe` trực tiếp, không giải nén ra ổ C |
-| **Điện thoại Android (`.apk`)** | **[CineFlow-Mobile-1.0.3.apk](https://github.com/quanganh296/Movie/releases/latest/download/CineFlow-Mobile-1.0.3.apk)** | Chép sang Android và bấm cài trực tiếp |
+| **PC Windows (Bộ cài `.exe`)** | **[CineFlow-Setup-1.0.4.exe](https://github.com/quanganh296/Movie/releases/latest/download/CineFlow-Setup-1.0.4.exe)** | Cài vào thư mục bạn chọn (VD: ổ D), dữ liệu lưu ngay cạnh app |
+| **PC Windows (Portable `.zip`)** | **[CineFlow-Portable-Win64-1.0.4.zip](https://github.com/quanganh296/Movie/releases/latest/download/CineFlow-Portable-Win64-1.0.4.zip)** | Giải nén ở ổ D rồi mở `CineFlow.exe` trực tiếp, không giải nén ra ổ C |
+| **Điện thoại Android (`.apk`)** | **[CineFlow-Mobile-1.0.4.apk](https://github.com/quanganh296/Movie/releases/latest/download/CineFlow-Mobile-1.0.4.apk)** | Trình duyệt WebView gốc (xem mượt YouTube, Anime, Web phim không bị chặn iframe) |
+
+> **Lưu ý về Windows SmartScreen**: Do bản phát hành mã nguồn mở chưa gắn chứng chỉ ký số thương mại (Code Signing Certificate), Windows có thể hiện cảnh báo *Unknown publisher* khi mở file tải từ Internet — hãy chọn **More info → Run anyway** (hoặc gắn chứng chỉ ký số vào GitHub Secrets `WIN_CSC_LINK` và `WIN_CSC_KEY_PASSWORD` để workflow tự động ký số bản phát hành Windows).
 
 ---
 

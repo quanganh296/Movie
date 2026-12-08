@@ -44,6 +44,8 @@ import {
 } from '../../utils/translator';
 
 interface WebMovieWorkspaceProps {
+  isVisibleTab?: boolean;
+  hasExternalModal?: boolean;
   sites: ExternalApp[];
   selectedSiteId: string | null;
   settings: AppSettings;
@@ -72,6 +74,8 @@ interface WebviewVideoState {
 }
 
 export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
+  isVisibleTab = true,
+  hasExternalModal = false,
   sites,
   selectedSiteId,
   settings,
@@ -85,6 +89,8 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
   onOpenSettings,
 }) => {
   const isElectron = Boolean(window.electronAPI?.isElectron);
+  const isAndroidNativeBrowser = Boolean(window.AndroidBrowser?.isAvailable?.());
+  const hasNativeBrowser = isElectron || isAndroidNativeBrowser;
 
   const activeSite = useMemo(
     () => sites.find((s) => s.id === selectedSiteId) || sites[0] || null,
@@ -134,11 +140,13 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
   const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
   const [liveHistory, setLiveHistory] = useState<DialogueLine[]>([]);
 
-  // Refs for webview, split drag, HLS direct video, and async callbacks
+  // Refs for webview, native Android slot, split drag, HLS direct video, and async callbacks
   const webviewContainerRef = useRef<HTMLDivElement>(null);
+  const androidSlotRef = useRef<HTMLDivElement>(null);
   const webviewElRef = useRef<any>(null);
   const splitStageRef = useRef<HTMLDivElement>(null);
   const directVideoRef = useRef<HTMLVideoElement>(null);
+  const [hasInnerModal, setHasInnerModal] = useState(false);
   const settingsRef = useRef(settings);
   const videoStateRef = useRef(videoState);
   const liveHistoryRef = useRef(liveHistory);
@@ -163,11 +171,65 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
       .catch(() => {});
   }, [isElectron]);
 
-  // Sync popup blocker setting to Electron main process
+  // Sync popup blocker setting to Electron main process / Android Native Browser
   useEffect(() => {
-    if (!isElectron || !window.electronAPI?.setPopupBlocker) return;
-    window.electronAPI.setPopupBlocker(settings.blockWebPopups).catch(() => {});
-  }, [isElectron, settings.blockWebPopups]);
+    if (isElectron && window.electronAPI?.setPopupBlocker) {
+      window.electronAPI.setPopupBlocker(settings.blockWebPopups).catch(() => {});
+    }
+    if (isAndroidNativeBrowser && window.AndroidBrowser?.setPopupBlocker) {
+      window.AndroidBrowser.setPopupBlocker(settings.blockWebPopups);
+    }
+  }, [isElectron, isAndroidNativeBrowser, settings.blockWebPopups]);
+
+  // Native Android Top-Level WebView lifecycle (URL load, pixel bounds sync, visibility, events)
+  useEffect(() => {
+    if (!isAndroidNativeBrowser || !window.AndroidBrowser) return;
+    window.AndroidBrowser.loadUrl(currentUrl);
+  }, [isAndroidNativeBrowser, currentUrl, reloadNonce]);
+
+  useEffect(() => {
+    if (!isAndroidNativeBrowser || !window.AndroidBrowser) return;
+    const shouldShow =
+      isVisibleTab && !hasExternalModal && !hasInnerModal && !showSiteDrawerMobile;
+    window.AndroidBrowser.setVisible(shouldShow);
+
+    const syncBounds = () => {
+      if (!shouldShow || !androidSlotRef.current || !window.AndroidBrowser) return;
+      const rect = androidSlotRef.current.getBoundingClientRect();
+      if (rect.width > 10 && rect.height > 10) {
+        window.AndroidBrowser.setBounds(rect.left, rect.top, rect.width, rect.height);
+      }
+    };
+
+    syncBounds();
+    const t1 = window.setTimeout(syncBounds, 60);
+    const t2 = window.setTimeout(syncBounds, 260);
+    window.addEventListener('resize', syncBounds);
+    window.addEventListener('orientationchange', syncBounds);
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && androidSlotRef.current) {
+      ro = new ResizeObserver(syncBounds);
+      ro.observe(androidSlotRef.current);
+    }
+
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+      window.removeEventListener('resize', syncBounds);
+      window.removeEventListener('orientationchange', syncBounds);
+      ro?.disconnect();
+    };
+  }, [
+    isAndroidNativeBrowser,
+    isVisibleTab,
+    hasExternalModal,
+    hasInnerModal,
+    showSiteDrawerMobile,
+    showDialoguePane,
+    topPanePercent,
+    isDraggingSplit,
+  ]);
 
   // Listen to Electron network subtitle sniffer & popup blocker notifications
   useEffect(() => {
@@ -323,6 +385,50 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
     [translateAndStoreLiveLine]
   );
 
+  // Listen to native Android top-level WebView events (URL, title, video state, captions, focus/mask)
+  useEffect(() => {
+    if (!isAndroidNativeBrowser) return;
+    const onBrowserEv = (ev: Event) => {
+      const detail = (ev as CustomEvent<any>).detail;
+      if (!detail) return;
+      if (detail.type === 'navigated') {
+        if (detail.url) setAddressDraft(detail.url);
+        if (detail.title) setPageTitle(detail.title);
+      } else if (detail.type === 'title') {
+        if (detail.title) setPageTitle(detail.title);
+      } else if (detail.type === 'popup-blocked') {
+        setBlockedPopups((n) => n + 1);
+      } else if (detail.type === 'video-state') {
+        setVideoState((prev) => ({
+          ...prev,
+          hasVideo: Boolean(detail.hasVideo),
+          hasDirectVideo: Boolean(detail.hasDirectVideo),
+          hasVideoIframe: Boolean(detail.hasVideoIframe),
+          isPlaying: Boolean(detail.isPlaying),
+          currentTime: Number(detail.currentTime) || 0,
+          duration: Number(detail.duration) || 0,
+          title: detail.title || prev.title,
+          url: detail.url || prev.url,
+          cinemaFocusEnabled: Boolean(detail.cinemaFocusEnabled),
+          hardsubMaskEnabled: Boolean(detail.hardsubMaskEnabled),
+        }));
+      } else if (detail.type === 'caption') {
+        if (detail.text) {
+          handleIncomingWebCaption(detail.text, Number(detail.currentTime) || 0, 'dom-caption');
+        }
+      } else if (detail.type === 'focus-changed') {
+        setVideoState((prev) => ({ ...prev, cinemaFocusEnabled: Boolean(detail.enabled) }));
+      } else if (detail.type === 'mask-changed') {
+        setVideoState((prev) => ({ ...prev, hardsubMaskEnabled: Boolean(detail.enabled) }));
+      }
+    };
+    window.addEventListener('cineflow-android-browser', onBrowserEv);
+    return () => {
+      window.removeEventListener('cineflow-android-browser', onBrowserEv);
+      window.AndroidBrowser?.setVisible(false);
+    };
+  }, [isAndroidNativeBrowser, handleIncomingWebCaption]);
+
   // Audio Capture & Real-time Translation Hook (PC Loopback / Mic / Browser Speech)
   const audio = useMovieAudioTranslator({
     settings,
@@ -453,10 +559,10 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
     };
   }, [isElectron, webviewPreloadUrl, currentUrl, reloadNonce, handleIncomingWebCaption]);
 
-  // Direct HTML5 / HLS video support when in Web/Mobile mode with direct stream URL
-  const directYoutubeId = !isElectron ? extractYouTubeId(currentUrl) : null;
+  // Direct HTML5 / HLS video support when in standard Web browser mode (not Electron & not Android native WebView)
+  const directYoutubeId = !hasNativeBrowser ? extractYouTubeId(currentUrl) : null;
   const isDirectVideoUrl =
-    !isElectron && /\.(mp4|webm|mov|m3u8)(\?|$|#)/i.test(currentUrl.trim());
+    !hasNativeBrowser && /\.(mp4|webm|mov|m3u8)(\?|$|#)/i.test(currentUrl.trim());
 
   useEffect(() => {
     if (!isDirectVideoUrl || !directVideoRef.current) return;
@@ -627,6 +733,10 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
   };
 
   const handleGoBack = () => {
+    if (isAndroidNativeBrowser) {
+      window.AndroidBrowser?.goBack();
+      return;
+    }
     try {
       if (webviewElRef.current?.canGoBack?.()) webviewElRef.current.goBack();
     } catch {
@@ -635,6 +745,10 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
   };
 
   const handleGoForward = () => {
+    if (isAndroidNativeBrowser) {
+      window.AndroidBrowser?.goForward();
+      return;
+    }
     try {
       if (webviewElRef.current?.canGoForward?.()) webviewElRef.current.goForward();
     } catch {
@@ -643,6 +757,10 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
   };
 
   const handleReload = () => {
+    if (isAndroidNativeBrowser) {
+      window.AndroidBrowser?.reload();
+      return;
+    }
     if (isElectron && webviewElRef.current?.reload) {
       try {
         webviewElRef.current.reload();
@@ -655,8 +773,14 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
   };
 
   const handleToggleCinemaFocus = () => {
+    if (isAndroidNativeBrowser) {
+      const next = !videoState.cinemaFocusEnabled;
+      window.AndroidBrowser?.toggleCinemaFocus(next);
+      if (next) setShowDialoguePane(true);
+      return;
+    }
     if (!isElectron || !webviewElRef.current) {
-      setFocusMessage('Tính năng Phóng to khung video web hoạt động trên bản PC Desktop (Electron).');
+      setFocusMessage('Tính năng Phóng to khung video web hoạt động trên bản PC Desktop & Android APK.');
       window.setTimeout(() => setFocusMessage(null), 3500);
       return;
     }
@@ -670,6 +794,10 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
   };
 
   const handleToggleHardsubMask = () => {
+    if (isAndroidNativeBrowser) {
+      window.AndroidBrowser?.toggleHardsubMask(!videoState.hardsubMaskEnabled);
+      return;
+    }
     if (!isElectron || !webviewElRef.current) return;
     const next = !videoState.hardsubMaskEnabled;
     try {
@@ -690,6 +818,10 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
   };
 
   const handleSeekWebVideo = (timeSec: number) => {
+    if (isAndroidNativeBrowser) {
+      window.AndroidBrowser?.seekVideo(timeSec);
+      return;
+    }
     if (isElectron && webviewElRef.current) {
       try {
         webviewElRef.current.send('cineflow:seek-video', timeSec);
@@ -808,7 +940,9 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
     setAddressDraft(site.url);
     setDetectedTracks([]);
     if (site.url === currentUrl) {
-      if (isElectron && webviewElRef.current?.loadURL) {
+      if (isAndroidNativeBrowser) {
+        window.AndroidBrowser?.loadUrl(site.url);
+      } else if (isElectron && webviewElRef.current?.loadURL) {
         try {
           webviewElRef.current.loadURL(site.url);
         } catch {
@@ -820,7 +954,7 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
     } else {
       setCurrentUrl(site.url);
     }
-  }, [currentUrl, isElectron, onSelectSiteId]);
+  }, [currentUrl, isAndroidNativeBrowser, isElectron, onSelectSiteId]);
 
   const handleOpenExternal = () => {
     if (window.electronAPI?.openExternal) {
@@ -900,7 +1034,7 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
           </button>
 
           {/* Back / Forward / Reload / Site Home */}
-          {isElectron && (
+          {hasNativeBrowser && (
             <div className="flex items-center gap-0.5 shrink-0">
               <button
                 onClick={handleGoBack}
@@ -961,10 +1095,10 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
           )}
 
           {/* Cinema Focus Mode Toggle (Isolate Movie Screen on Top!) */}
-          {isElectron && (
+          {hasNativeBrowser && (
             <button
               onClick={handleToggleCinemaFocus}
-              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-extrabold border transition cursor-pointer shrink-0 ${
+              className={`flex items-center gap-1.5 px-2 py-1.5 sm:px-2.5 rounded-xl text-xs font-extrabold border transition cursor-pointer shrink-0 ${
                 videoState.cinemaFocusEnabled
                   ? 'bg-amber-500 text-slate-950 border-amber-400 shadow-lg shadow-amber-500/25'
                   : videoState.hasVideo
@@ -988,10 +1122,10 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
           )}
 
           {/* Hardsub Mask Toggle (Cover bad burned-in Vietsub on movies without a CC off button!) */}
-          {isElectron && (
+          {hasNativeBrowser && (
             <button
               onClick={handleToggleHardsubMask}
-              className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer shrink-0 ${
+              className={`flex items-center gap-1 px-2 py-1.5 sm:px-2.5 rounded-xl text-xs font-bold border transition cursor-pointer shrink-0 ${
                 videoState.hardsubMaskEnabled
                   ? 'bg-sky-500/25 border-sky-400/60 text-sky-200 shadow-md shadow-sky-500/15'
                   : 'bg-white/8 hover:bg-white/15 border-white/10 text-slate-300'
@@ -1076,7 +1210,7 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
           </div>
         )}
 
-        {!isElectron && !directYoutubeId && !isDirectVideoUrl && !hideWebIframeHint && (
+        {!hasNativeBrowser && !directYoutubeId && !isDirectVideoUrl && !hideWebIframeHint && (
           <div className="px-3 py-1.5 bg-violet-500/12 border-b border-violet-500/25 flex flex-wrap items-center justify-between gap-2 text-[11px] text-violet-200 shrink-0">
             <div className="flex items-center gap-1.5 min-w-0 flex-1">
               <Info className="w-3.5 h-3.5 text-violet-400 shrink-0" />
@@ -1115,6 +1249,13 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
           >
             {isElectron ? (
               <div ref={webviewContainerRef} className="w-full h-full" />
+            ) : isAndroidNativeBrowser ? (
+              <div
+                ref={androidSlotRef}
+                className="w-full h-full bg-black flex items-center justify-center text-xs text-slate-500"
+              >
+                Đang tải trang phim trên trình duyệt gốc Android...
+              </div>
             ) : directYoutubeId ? (
               <iframe
                 key={`yt-${directYoutubeId}-${reloadNonce}`}
@@ -1230,6 +1371,7 @@ export const WebMovieWorkspace: React.FC<WebMovieWorkspaceProps> = ({
                 loadingTrackUrl={loadingTrackUrl}
                 audio={audio}
                 onOpenSettings={onOpenSettings}
+                onModalVisibilityChange={setHasInnerModal}
               />
             </div>
           )}
