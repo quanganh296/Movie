@@ -10,7 +10,7 @@
     "preview": "vite preview --host",
     "desktop:dev": "concurrently -k \"vite --port 5173\" \"wait-on http://localhost:5173 && electron .\"",
     "desktop:start": "npm run build && electron .",
-    "desktop:build": "npm run build && electron-builder --win",
+    "desktop:build": "npm run build && electron-builder --win --publish never",
     "mobile:sync": "npm run build && npx cap sync",
     "mobile:add-android": "npx cap add android",
     "mobile:android": "npm run build && npx cap sync android && npx cap open android",
