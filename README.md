@@ -8,9 +8,9 @@
 
 | Nền tảng | Tệp tải về | Ghi chú |
 | :--- | :--- | :--- |
-| **PC Windows (Bộ cài `.exe`)** | **[CineFlow-Setup-1.0.5.exe](https://github.com/quanganh296/Movie/releases/latest/download/CineFlow-Setup-1.0.5.exe)** | Cài vào thư mục bạn chọn (VD: ổ D), dữ liệu lưu ngay cạnh app |
-| **PC Windows (Portable `.zip`)** | **[CineFlow-Portable-Win64-1.0.5.zip](https://github.com/quanganh296/Movie/releases/latest/download/CineFlow-Portable-Win64-1.0.5.zip)** | Giải nén ở ổ D rồi mở `CineFlow.exe` trực tiếp, không giải nén ra ổ C |
-| **Điện thoại Android (`.apk`)** | **[CineFlow-Mobile-1.0.5.apk](https://github.com/quanganh296/Movie/releases/latest/download/CineFlow-Mobile-1.0.5.apk)** | Trình duyệt WebView gốc (xem mượt YouTube, Anime, Web phim không bị chặn iframe) |
+| **PC Windows (Bộ cài `.exe`)** | **[CineFlow-Setup-1.0.6.exe](https://github.com/quanganh296/Movie/releases/latest/download/CineFlow-Setup-1.0.6.exe)** | Cài vào thư mục bạn chọn (VD: ổ D), dữ liệu lưu ngay cạnh app |
+| **PC Windows (Portable `.zip`)** | **[CineFlow-Portable-Win64-1.0.6.zip](https://github.com/quanganh296/Movie/releases/latest/download/CineFlow-Portable-Win64-1.0.6.zip)** | Giải nén ở ổ D rồi mở `CineFlow.exe` trực tiếp, không giải nén ra ổ C |
+| **Điện thoại Android (`.apk`)** | **[CineFlow-Mobile-1.0.6.apk](https://github.com/quanganh296/Movie/releases/latest/download/CineFlow-Mobile-1.0.6.apk)** | Trình duyệt WebView gốc + Thu âm nội bộ không làm dừng phim + Whisper AI đa ngôn ngữ miễn phí |
 
 > **Lưu ý về Windows SmartScreen**: Do bản phát hành mã nguồn mở chưa gắn chứng chỉ ký số thương mại (Code Signing Certificate), Windows có thể hiện cảnh báo *Unknown publisher* khi mở file tải từ Internet — hãy chọn **More info → Run anyway** (hoặc gắn chứng chỉ ký số vào GitHub Secrets `WIN_CSC_LINK` và `WIN_CSC_KEY_PASSWORD` để workflow tự động ký số bản phát hành Windows).
 
@@ -32,7 +32,7 @@
 
 2. **Mobile — Xem & Dịch trên Điện Thoại + Đồng Bộ PC → Mobile qua Wi-Fi**:
    - Giao diện màn hình dọc **Trên chiếu phim — Dưới khung lời thoại & dịch** gọn gàng cho điện thoại.
-   - Tích hợp nhận diện giọng nói gốc của **Android (`SpeechRecognizer`)** 100% miễn phí không cần API Key.
+   - Thu âm thanh phim nội bộ Android 10–15 (`AudioPlaybackCapture` + dự phòng Micro `AudioRecord`) **tuyệt đối không chiếm AudioFocus nên không bao giờ làm dừng phim**, kết hợp **Whisper AI đa ngôn ngữ chạy nền riêng** + bộ dịch HTTP gốc Android không lỗi CORS (100% miễn phí không cần API Key).
    - **PC → Mobile Live Sync**: Khi mở app PC, tự mở máy chủ nội bộ cổng `17890` (`http://<IP-PC>:17890`) giúp điện thoại cùng Wi-Fi hiển thị song ngữ lời thoại trực tiếp từ phim đang chiếu trên PC.
 
 ---

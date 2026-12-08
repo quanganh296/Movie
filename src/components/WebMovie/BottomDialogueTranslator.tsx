@@ -38,6 +38,7 @@ import { downloadTextFile, formatDuration } from '../../utils/mediaUtils';
 
 interface AudioControllerLike {
   isElectron: boolean;
+  hasAndroidCapture?: boolean;
   hasBrowserSpeech: boolean;
   hasAiAudioKey: boolean;
   isListening: boolean;
@@ -393,11 +394,11 @@ export const BottomDialogueTranslator: React.FC<BottomDialogueTranslatorProps> =
             </button>
           ) : (
             <div className="flex items-center gap-1">
-              {audio.isElectron ? (
+              {audio.isElectron || audio.hasAndroidCapture ? (
                 <button
-                  onClick={audio.startSystemAudio}
+                  onClick={audio.isElectron ? audio.startSystemAudio : audio.startSmart}
                   className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 text-[11px] font-extrabold transition cursor-pointer"
-                  title="Bắt trực tiếp âm thanh phát ra từ phim trên PC (không cần Micro, không lẫn tiếng ồn)"
+                  title="Bắt trực tiếp âm thanh phát ra từ phim (không làm dừng phim, không lẫn tiếng ồn)"
                 >
                   <Headphones className="w-3.5 h-3.5" />
                   Nghe âm thanh phim
@@ -413,11 +414,11 @@ export const BottomDialogueTranslator: React.FC<BottomDialogueTranslatorProps> =
                 </button>
               )}
 
-              {audio.isElectron && (
+              {(audio.isElectron || audio.hasAndroidCapture) && (
                 <button
                   onClick={audio.startMicAiAudio}
                   className="p-1.5 rounded-lg bg-white/8 hover:bg-white/15 text-slate-300 cursor-pointer"
-                  title="Hoặc thu qua Microphone"
+                  title="Hoặc thu qua Microphone loa ngoài (không làm dừng phim)"
                 >
                   <Mic className="w-3.5 h-3.5" />
                 </button>
@@ -451,8 +452,8 @@ export const BottomDialogueTranslator: React.FC<BottomDialogueTranslatorProps> =
             </button>
           )}
 
-          {/* Quick PC Whisper Model Selector (Speed vs Japanese/Chinese Accuracy) */}
-          {audio.isElectron && !audio.hasAiAudioKey && (
+          {/* Quick Local Whisper Model Selector (PC & Android Mobile: Speed vs Japanese/Chinese Accuracy) */}
+          {(audio.isElectron || audio.hasAndroidCapture) && !audio.hasAiAudioKey && (
             <select
               value={settings.localWhisperModel || 'base'}
               onChange={(e) =>
@@ -460,8 +461,8 @@ export const BottomDialogueTranslator: React.FC<BottomDialogueTranslatorProps> =
                   localWhisperModel: e.target.value as 'tiny' | 'base' | 'small',
                 })
               }
-              className="hidden md:block px-2 py-1 rounded-lg bg-slate-950 border border-emerald-500/30 text-[11px] text-emerald-200 focus:outline-none focus:border-emerald-400 whitespace-nowrap"
-              title="Độ chuẩn nhận diện giọng nói miễn phí trên PC (Small chuẩn nhất cho Nhật/Trung/Hàn)"
+              className="px-2 py-1 rounded-lg bg-slate-950 border border-emerald-500/30 text-[11px] text-emerald-200 focus:outline-none focus:border-emerald-400 whitespace-nowrap"
+              title="Độ chuẩn nhận diện giọng nói miễn phí (Tiny siêu tốc ~60MB, Base cân bằng ~130MB, Small chuẩn nhất cho Nhật/Trung)"
             >
               <option value="tiny" className="bg-slate-950 text-white">
                 ⚡ Siêu tốc (Tiny)

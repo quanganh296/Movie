@@ -11,12 +11,35 @@ import {
   translateContextualDialogue,
 } from '../utils/translator';
 import { createId } from '../utils/mediaUtils';
+import {
+  onWebWhisperProgress,
+  resetWebWhisperLang,
+  transcribeWebWhisper,
+  warmupWebWhisper,
+} from '../utils/webWhisperClient';
 
 export type AudioInputMode =
   | 'system-audio'
   | 'microphone'
+  | 'android-playback'
+  | 'android-mic'
   | 'android-speech'
   | 'browser-speech';
+
+function decodePcm16Base64ToFloat32(base64: string): Float32Array {
+  const bin = window.atob(base64);
+  const len = bin.length;
+  const sampleCount = Math.floor(len / 2);
+  const out = new Float32Array(sampleCount);
+  for (let i = 0; i < sampleCount; i++) {
+    const lo = bin.charCodeAt(i * 2);
+    const hi = bin.charCodeAt(i * 2 + 1);
+    let val = lo | (hi << 8);
+    if (val >= 0x8000) val -= 0x10000;
+    out[i] = val / 32768;
+  }
+  return out;
+}
 
 interface SpeechRecognitionAlternativeLike {
   transcript: string;
@@ -114,8 +137,10 @@ export function useMovieAudioTranslator({
 }: UseMovieAudioTranslatorOptions) {
   const isElectron = Boolean(window.electronAPI?.isElectron);
   const hasLocalWhisper = Boolean(window.electronAPI?.transcribeLocalAudio);
-  const hasAndroidSpeech = Boolean(window.AndroidSpeech);
-  const hasBrowserSpeech = Boolean(getSpeechRecognitionCtor()) && !isElectron;
+  const hasAndroidCapture = Boolean(window.AndroidAudioCapture?.isAvailable?.());
+  const hasAndroidSpeech = Boolean(window.AndroidSpeech) && !hasAndroidCapture;
+  const hasBrowserSpeech =
+    Boolean(getSpeechRecognitionCtor()) && !isElectron && !hasAndroidCapture;
 
   const [isListening, setIsListening] = useState(false);
   const [activeMode, setActiveMode] = useState<AudioInputMode | null>(null);
@@ -151,39 +176,81 @@ export function useMovieAudioTranslator({
   const shouldRestartSpeechRef = useRef(false);
   const activeRef = useRef(false);
   const androidActiveRef = useRef(false);
+  const androidCaptureActiveRef = useRef(false);
+  const androidWorkerBusyRef = useRef(false);
+  const androidQueuedChunkRef = useRef<{
+    pcm16Base64: string;
+    mode: string;
+    capturedTime: number;
+  } | null>(null);
 
   useEffect(() => {
-    if (!window.electronAPI?.onLocalWhisperProgress) return;
-    return window.electronAPI.onLocalWhisperProgress((info) => {
-      if (info.status === 'ready') {
-        setModelProgress(null);
-      } else {
-        setModelProgress(info);
-      }
-    });
-  }, []);
+    const unsubs: Array<() => void> = [];
+    if (window.electronAPI?.onLocalWhisperProgress) {
+      unsubs.push(
+        window.electronAPI.onLocalWhisperProgress((info) => {
+          if (info.status === 'ready') {
+            setModelProgress(null);
+          } else {
+            setModelProgress(info);
+          }
+        })
+      );
+    }
+    if (hasAndroidCapture) {
+      unsubs.push(
+        onWebWhisperProgress((info) => {
+          if (info.status === 'ready') {
+            setModelProgress(null);
+          } else {
+            setModelProgress(info);
+          }
+        })
+      );
+    }
+    return () => {
+      unsubs.forEach((u) => u());
+    };
+  }, [hasAndroidCapture]);
 
   useEffect(() => {
     if (settings.liveCaptionLang !== 'auto') {
       setDetectedLang('');
     }
     window.electronAPI?.resetDetectedLanguage?.().catch(() => {});
-  }, [settings.liveCaptionLang]);
+    if (hasAndroidCapture) {
+      resetWebWhisperLang().catch(() => {});
+    }
+  }, [settings.liveCaptionLang, hasAndroidCapture]);
 
   const resetDetectedLang = useCallback(() => {
     setDetectedLang('');
     lastEmittedOriginalRef.current = '';
     window.electronAPI?.resetDetectedLanguage?.().catch(() => {});
-  }, []);
+    if (hasAndroidCapture) {
+      resetWebWhisperLang().catch(() => {});
+    }
+  }, [hasAndroidCapture]);
 
   const stop = useCallback(() => {
     activeRef.current = false;
     shouldRestartSpeechRef.current = false;
     audioLevelRef.current = 0;
+    androidQueuedChunkRef.current = null;
     setIsListening(false);
     setActiveMode(null);
+    setIsProcessingChunk(false);
     setInterimText('');
     setStatusLabel('');
+
+    if (androidCaptureActiveRef.current) {
+      androidCaptureActiveRef.current = false;
+      try {
+        window.AndroidAudioCapture?.stop();
+      } catch {
+        // ignore
+      }
+    }
 
     if (androidActiveRef.current) {
       androidActiveRef.current = false;
@@ -345,6 +412,178 @@ export function useMovieAudioTranslator({
         });
     },
     []
+  );
+
+  // Native Zero-AudioFocus Android Movie Audio Capture Listener (Internal Playback / Mic -> Whisper Web Worker or Cloud AI!)
+  useEffect(() => {
+    if (!hasAndroidCapture) return;
+
+    const processAndroidChunk = (pcm16Base64: string, mode: string, capturedTime: number) => {
+      if (!androidCaptureActiveRef.current || !pcm16Base64) return;
+
+      // Latest-priority slot: never let Whisper backlog fall behind live movie audio!
+      if (androidWorkerBusyRef.current) {
+        androidQueuedChunkRef.current = { pcm16Base64, mode, capturedTime };
+        return;
+      }
+
+      androidWorkerBusyRef.current = true;
+      setIsProcessingChunk(true);
+      const srcTag: 'audio-loopback' | 'mic' = mode === 'playback' ? 'audio-loopback' : 'mic';
+
+      const onDone = () => {
+        androidWorkerBusyRef.current = false;
+        if (androidQueuedChunkRef.current && androidCaptureActiveRef.current) {
+          const next = androidQueuedChunkRef.current;
+          androidQueuedChunkRef.current = null;
+          processAndroidChunk(next.pcm16Base64, next.mode, next.capturedTime);
+        } else {
+          setIsProcessingChunk(false);
+        }
+      };
+
+      let samples: Float32Array;
+      try {
+        samples = decodePcm16Base64ToFloat32(pcm16Base64);
+      } catch {
+        onDone();
+        return;
+      }
+
+      if (samples.length < 6400) {
+        onDone();
+        return;
+      }
+
+      if (shouldUseCloudAudioApi()) {
+        const ctxPayload = {
+          movieTitle: movieTitleRef.current,
+          recentHistory: getRecentHistoryRef.current ? getRecentHistoryRef.current() : [],
+        };
+        transcribeAndTranslateAudio(
+          encodeMonoWav(samples, 16000, 16000),
+          settingsRef.current,
+          ctxPayload
+        )
+          .then((result) => {
+            if (!result || !result.originalText) return;
+            onLineCapturedRef.current({
+              id: createId('aud'),
+              startTime: capturedTime,
+              endTime: capturedTime + 3.5,
+              speaker: result.speaker,
+              originalText: result.originalText,
+              translatedText: result.translatedText,
+              note: result.note,
+              isLive: true,
+              source: srcTag,
+            });
+          })
+          .catch(async () => {
+            const stt = await transcribeWebWhisper({
+              samples,
+              language: settingsRef.current.liveCaptionLang || 'auto',
+              modelSize: settingsRef.current.localWhisperModel || 'base',
+            });
+            if (stt?.text) {
+              emitAndTranslateProgressively(stt.text, srcTag, capturedTime, stt.detectedLang);
+            }
+          })
+          .finally(onDone);
+        return;
+      }
+
+      transcribeWebWhisper({
+        samples,
+        language: settingsRef.current.liveCaptionLang || 'auto',
+        modelSize: settingsRef.current.localWhisperModel || 'base',
+      })
+        .then((stt) => {
+          if (!stt?.text) return;
+          emitAndTranslateProgressively(stt.text, srcTag, capturedTime, stt.detectedLang);
+        })
+        .catch((err: any) => {
+          setError(err?.message || 'Lỗi nhận diện âm thanh phim trên điện thoại.');
+        })
+        .finally(onDone);
+    };
+
+    const onAndroidAudio = (ev: Event) => {
+      if (!androidCaptureActiveRef.current) return;
+      const detail = (
+        ev as CustomEvent<{
+          type: string;
+          pcm16Base64?: string;
+          mode?: string;
+          level?: number;
+          message?: string;
+        }>
+      ).detail;
+      if (!detail) return;
+
+      if (detail.type === 'rms') {
+        if (typeof detail.level === 'number' && Number.isFinite(detail.level)) {
+          audioLevelRef.current = detail.level;
+        }
+      } else if (detail.type === 'status') {
+        if (detail.mode === 'playback') setActiveMode('android-playback');
+        else if (detail.mode === 'mic') setActiveMode('android-mic');
+        if (detail.message) setStatusLabel(detail.message);
+      } else if (detail.type === 'chunk' && detail.pcm16Base64) {
+        const t = getCurrentTimeRef.current ? getCurrentTimeRef.current() : 0;
+        processAndroidChunk(detail.pcm16Base64, detail.mode || 'playback', t);
+      } else if (detail.type === 'error') {
+        setError(detail.message || 'Không thể thu âm thanh phim trên điện thoại.');
+        stop();
+      } else if (detail.type === 'stopped') {
+        if (androidCaptureActiveRef.current) {
+          stop();
+        }
+      }
+    };
+
+    window.addEventListener('cineflow-android-audio', onAndroidAudio);
+    return () => window.removeEventListener('cineflow-android-audio', onAndroidAudio);
+  }, [emitAndTranslateProgressively, hasAndroidCapture, shouldUseCloudAudioApi, stop]);
+
+  const startAndroidAudioCapture = useCallback(
+    (mode: 'playback' | 'mic' = 'playback') => {
+      stop();
+      setError(null);
+      if (!window.AndroidAudioCapture?.isAvailable?.()) {
+        setError('Không tìm thấy bộ thu âm thanh phim Android.');
+        return;
+      }
+
+      const useCloud = shouldUseCloudAudioApi();
+      androidCaptureActiveRef.current = true;
+      activeRef.current = true;
+      lastEmittedOriginalRef.current = '';
+      setIsListening(true);
+      setActiveMode(mode === 'playback' ? 'android-playback' : 'android-mic');
+      setStatusLabel(
+        mode === 'playback'
+          ? 'Đang bật thu âm thanh nội bộ phim (Không làm dừng phim)...'
+          : 'Đang bật thu âm Micro loa ngoài (Không làm dừng phim)...'
+      );
+
+      if (!useCloud) {
+        warmupWebWhisper(settingsRef.current.localWhisperModel || 'base').catch((err: any) => {
+          setError(
+            err?.message ||
+              'Không thể tải bộ nghe AI miễn phí lần đầu (hãy kiểm tra kết nối Wi-Fi/4G).'
+          );
+        });
+      }
+
+      try {
+        window.AndroidAudioCapture.start(mode);
+      } catch (err: any) {
+        stop();
+        setError(err?.message || 'Không thể khởi động thu âm thanh trên điện thoại.');
+      }
+    },
+    [shouldUseCloudAudioApi, stop]
   );
 
   useEffect(() => {
@@ -790,6 +1029,13 @@ export function useMovieAudioTranslator({
       void startVadAudioCapture('system-audio');
       return;
     }
+    if (hasAndroidCapture) {
+      const preferMode = window.AndroidAudioCapture?.supportsInternalCapture?.()
+        ? 'playback'
+        : 'mic';
+      startAndroidAudioCapture(preferMode);
+      return;
+    }
     if (hasAndroidSpeech) {
       startAndroidSpeech();
       return;
@@ -806,10 +1052,12 @@ export function useMovieAudioTranslator({
       'Trình duyệt này không hỗ trợ nhận diện giọng nói. Hãy mở bằng bản PC (.exe), Android (.apk) hoặc Chrome/Edge.'
     );
   }, [
+    hasAndroidCapture,
     hasAndroidSpeech,
     hasBrowserSpeech,
     isElectron,
     shouldUseCloudAudioApi,
+    startAndroidAudioCapture,
     startAndroidSpeech,
     startBrowserSpeech,
     startVadAudioCapture,
@@ -822,6 +1070,7 @@ export function useMovieAudioTranslator({
   return {
     isElectron,
     hasLocalWhisper,
+    hasAndroidCapture,
     hasAndroidSpeech,
     hasBrowserSpeech,
     hasAiAudioKey: shouldUseCloudAudioApi(),
@@ -837,9 +1086,16 @@ export function useMovieAudioTranslator({
     error,
     clearError: () => setError(null),
     startSmart,
-    startSystemAudio: () => startVadAudioCapture('system-audio'),
+    startSystemAudio: () =>
+      hasAndroidCapture
+        ? startAndroidAudioCapture('playback')
+        : startVadAudioCapture('system-audio'),
     startMicAiAudio: () =>
-      hasAndroidSpeech ? startAndroidSpeech() : startVadAudioCapture('microphone'),
+      hasAndroidCapture
+        ? startAndroidAudioCapture('mic')
+        : hasAndroidSpeech
+          ? startAndroidSpeech()
+          : startVadAudioCapture('microphone'),
     startBrowserSpeech,
     stop,
   };

@@ -148,6 +148,9 @@ function translateProxyPlugin(): Plugin {
 export default defineConfig({
   base: './',
   plugins: [react(), tailwindcss(), translateProxyPlugin()],
+  worker: {
+    format: 'es',
+  },
   server: {
     port: 5173,
     host: true,

@@ -149,6 +149,75 @@ export interface AudioTranscribeTranslateResult {
 // Fast in-memory cache for free engine to avoid redundant API hits on repeated live captions
 const freeCache = new Map<string, string>();
 
+// Native Android HTTP bridge (100% CORS-free multi-pool Google/MyMemory translator inside APK)
+let androidTranslateSeq = 0;
+let androidTranslateListenerAttached = false;
+const androidTranslatePending = new Map<
+  string,
+  { resolve: (text: string) => void; reject: (err: Error) => void; timer: number }
+>();
+
+function translateViaAndroidNative(
+  text: string,
+  sourceLang: string,
+  targetLang: string,
+  prevContextLine?: string
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (!window.AndroidTranslate?.isAvailable?.()) {
+      reject(new Error('AndroidTranslate unavailable'));
+      return;
+    }
+
+    if (!androidTranslateListenerAttached) {
+      androidTranslateListenerAttached = true;
+      window.addEventListener('cineflow-android-translate', (ev: Event) => {
+        const detail = (
+          ev as CustomEvent<{
+            id?: string;
+            translatedText?: string;
+            error?: string;
+          }>
+        ).detail;
+        if (!detail?.id) return;
+        const entry = androidTranslatePending.get(detail.id);
+        if (!entry) return;
+        androidTranslatePending.delete(detail.id);
+        window.clearTimeout(entry.timer);
+        if (detail.error || !detail.translatedText) {
+          entry.reject(new Error(detail.error || 'Android native translate empty'));
+        } else {
+          entry.resolve(detail.translatedText);
+        }
+      });
+    }
+
+    const reqId = `at_${++androidTranslateSeq}_${Date.now()}`;
+    const timer = window.setTimeout(() => {
+      const entry = androidTranslatePending.get(reqId);
+      if (entry) {
+        androidTranslatePending.delete(reqId);
+        entry.reject(new Error('Android native translate timeout'));
+      }
+    }, 6000);
+
+    androidTranslatePending.set(reqId, { resolve, reject, timer });
+    try {
+      window.AndroidTranslate.translate(
+        reqId,
+        text,
+        sourceLang,
+        targetLang,
+        prevContextLine || ''
+      );
+    } catch (err: any) {
+      androidTranslatePending.delete(reqId);
+      window.clearTimeout(timer);
+      reject(err instanceof Error ? err : new Error(String(err)));
+    }
+  });
+}
+
 function getLangName(code: string): string {
   return SUPPORTED_LANGUAGES.find((l) => l.code === code)?.label || code;
 }
@@ -268,6 +337,21 @@ export async function translateViaFreeEngines(
         prevContextLine,
       });
       if (res?.translatedText) return remember(res.translatedText);
+    } catch {
+      // fall through
+    }
+  }
+
+  // 1.5. Android APK native Java HTTP bridge (100% CORS-free multi-pool Google + GTX + MyMemory!)
+  if (window.AndroidTranslate?.isAvailable?.()) {
+    try {
+      const nativeOut = await translateViaAndroidNative(
+        trimmed,
+        effectiveSource,
+        effectiveTarget,
+        prevContextLine
+      );
+      if (nativeOut) return remember(nativeOut);
     } catch {
       // fall through
     }

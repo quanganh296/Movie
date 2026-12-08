@@ -191,6 +191,24 @@ export interface AndroidSpeechBridge {
   stop: () => void;
 }
 
+export interface AndroidAudioCaptureBridge {
+  isAvailable: () => boolean;
+  supportsInternalCapture: () => boolean;
+  start: (mode: 'playback' | 'mic') => void;
+  stop: () => void;
+}
+
+export interface AndroidTranslateBridge {
+  isAvailable: () => boolean;
+  translate: (
+    reqId: string,
+    text: string,
+    sourceLang: string,
+    targetLang: string,
+    prevContextLine: string
+  ) => void;
+}
+
 export interface AndroidBrowserBridge {
   isAvailable: () => boolean;
   loadUrl: (url: string) => void;
@@ -209,6 +227,8 @@ declare global {
   interface Window {
     electronAPI?: ElectronBridgeAPI;
     AndroidSpeech?: AndroidSpeechBridge;
+    AndroidAudioCapture?: AndroidAudioCaptureBridge;
+    AndroidTranslate?: AndroidTranslateBridge;
     AndroidBrowser?: AndroidBrowserBridge;
   }
 }

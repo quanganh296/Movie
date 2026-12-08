@@ -2,19 +2,21 @@ package com.cineflow.app;
 
 import android.Manifest;
 import android.annotation.SuppressLint;
+import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Message;
-import android.speech.RecognitionListener;
-import android.speech.RecognizerIntent;
-import android.speech.SpeechRecognizer;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebChromeClient;
@@ -26,16 +28,32 @@ import android.widget.FrameLayout;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
+import org.json.JSONArray;
 import org.json.JSONObject;
-import java.util.ArrayList;
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class MainActivity extends BridgeActivity {
     private static final int AUDIO_PERMISSION_REQUEST_CODE = 1001;
+    private static final int MEDIA_PROJECTION_REQUEST_CODE = 1002;
+    private static final String CHROME_UA =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
 
-    private SpeechRecognizer speechRecognizer;
-    private boolean keepListening = false;
-    private String currentLang = "en-US";
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService translateExecutor = Executors.newFixedThreadPool(4);
+
+    // Zero-AudioFocus native audio capture state (replaces Google SpeechRecognizer which stole AudioFocus & paused video!)
+    private String pendingCaptureMode = "playback";
+    private boolean pendingStartAfterPermission = false;
+    private boolean lastKnownVideoPlaying = false;
+    private boolean resumeVideoAfterConsent = false;
 
     // Native top-level Movie WebView (eliminates iframe X-Frame-Options / ERR_BLOCKED_BY_RESPONSE & black video!)
     private WebView movieWebView;
@@ -51,11 +69,74 @@ public class MainActivity extends BridgeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
+        // Keep screen awake smoothly while watching movies & reading subtitles
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+        MovieAudioCaptureService.setListener(new MovieAudioCaptureService.CaptureListener() {
+            @Override
+            public void onChunkBase64(String pcm16Base64, String activeMode) {
+                try {
+                    JSONObject obj = new JSONObject();
+                    obj.put("type", "chunk");
+                    obj.put("pcm16Base64", pcm16Base64);
+                    obj.put("mode", activeMode);
+                    obj.put("sampleRate", 16000);
+                    emitEventToReact("cineflow-android-audio", obj);
+                } catch (Exception ignored) {
+                }
+            }
+
+            @Override
+            public void onRms(float normalizedLevel) {
+                try {
+                    JSONObject obj = new JSONObject();
+                    obj.put("type", "rms");
+                    obj.put("level", normalizedLevel);
+                    emitEventToReact("cineflow-android-audio", obj);
+                } catch (Exception ignored) {
+                }
+            }
+
+            @Override
+            public void onStatus(String activeMode, String message) {
+                try {
+                    JSONObject obj = new JSONObject();
+                    obj.put("type", "status");
+                    obj.put("mode", activeMode);
+                    obj.put("message", message);
+                    emitEventToReact("cineflow-android-audio", obj);
+                } catch (Exception ignored) {
+                }
+            }
+
+            @Override
+            public void onError(String errorMessage) {
+                try {
+                    JSONObject obj = new JSONObject();
+                    obj.put("type", "error");
+                    obj.put("message", errorMessage);
+                    emitEventToReact("cineflow-android-audio", obj);
+                } catch (Exception ignored) {
+                }
+            }
+
+            @Override
+            public void onStopped() {
+                try {
+                    JSONObject obj = new JSONObject();
+                    obj.put("type", "stopped");
+                    emitEventToReact("cineflow-android-audio", obj);
+                } catch (Exception ignored) {
+                }
+            }
+        });
+
         if (this.bridge != null && this.bridge.getWebView() != null) {
             WebView capWebView = this.bridge.getWebView();
             capWebView.getSettings().setMediaPlaybackRequiresUserGesture(false);
             capWebView.getSettings().setDomStorageEnabled(true);
-            capWebView.addJavascriptInterface(new AndroidSpeechBridge(), "AndroidSpeech");
+            capWebView.addJavascriptInterface(new AndroidAudioCaptureBridge(), "AndroidAudioCapture");
+            capWebView.addJavascriptInterface(new AndroidTranslateBridge(), "AndroidTranslate");
             capWebView.addJavascriptInterface(new AndroidBrowserBridge(), "AndroidBrowser");
         }
     }
@@ -71,21 +152,32 @@ public class MainActivity extends BridgeActivity {
         });
     }
 
-    private void emitSpeechEvent(String type, String text) {
-        try {
-            JSONObject obj = new JSONObject();
-            obj.put("type", type);
-            obj.put("text", text == null ? "" : text);
-            emitEventToReact("cineflow-android-speech", obj);
-        } catch (Exception ignored) {
-        }
-    }
-
     private void emitBrowserEvent(String type, JSONObject extra) {
         try {
             JSONObject obj = extra != null ? extra : new JSONObject();
             obj.put("type", type);
             emitEventToReact("cineflow-android-browser", obj);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void emitAudioStatus(String mode, String message) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "status");
+            obj.put("mode", mode);
+            obj.put("message", message);
+            emitEventToReact("cineflow-android-audio", obj);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void emitAudioError(String message) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "error");
+            obj.put("message", message);
+            emitEventToReact("cineflow-android-audio", obj);
         } catch (Exception ignored) {
         }
     }
@@ -121,12 +213,13 @@ public class MainActivity extends BridgeActivity {
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         settings.setJavaScriptCanOpenWindowsAutomatically(false);
         settings.setSupportMultipleWindows(true);
+        settings.setCacheMode(WebSettings.LOAD_DEFAULT);
 
         // Clean modern Chrome Mobile UA (remove '; wv' token so YouTube & streaming players never block it!)
         String defaultUa = settings.getUserAgentString();
         String cleanUa = defaultUa != null
                 ? defaultUa.replace("; wv", "").replaceAll("Version/\\d+\\.\\d+\\s*", "")
-                : "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+                : CHROME_UA;
         settings.setUserAgentString(cleanUa);
 
         CookieManager cookieManager = CookieManager.getInstance();
@@ -143,14 +236,12 @@ public class MainActivity extends BridgeActivity {
                 String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase() : "";
                 if ("http".equals(scheme) || "https".equals(scheme)) {
                     String targetUrl = uri.toString();
-                    // Block obvious ad/popup/betting redirect domains if popup blocker is active
                     if (blockPopups && request.isForMainFrame() && isLikelyAdRedirect(targetUrl, view.getUrl())) {
                         emitBrowserEvent("popup-blocked", null);
                         return true;
                     }
-                    return false; // Load inside this native WebView!
+                    return false;
                 }
-                // Block intent:// / market:// ad hijacks cleanly
                 return true;
             }
 
@@ -174,7 +265,6 @@ public class MainActivity extends BridgeActivity {
         wv.setWebChromeClient(new WebChromeClient() {
             @Override
             public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
-                // Block spam ad popups on streaming websites!
                 if (blockPopups) {
                     emitBrowserEvent("popup-blocked", null);
                     return false;
@@ -245,14 +335,11 @@ public class MainActivity extends BridgeActivity {
     private boolean isLikelyAdRedirect(String targetUrl, String currentUrl) {
         if (targetUrl == null) return false;
         String lower = targetUrl.toLowerCase();
-        if (lower.contains("doubleclick.net") || lower.contains("googlesyndication")
+        return lower.contains("doubleclick.net") || lower.contains("googlesyndication")
                 || lower.contains("popads") || lower.contains("propellerads")
                 || lower.contains("exoclick") || lower.contains("adsterra")
                 || lower.contains("bet88") || lower.contains("kubet")
-                || lower.contains("1xbet") || lower.contains("shopee.vn/universal-link")) {
-            return true;
-        }
-        return false;
+                || lower.contains("1xbet") || lower.contains("shopee.vn/universal-link");
     }
 
     private void injectMobileBridgeScript(WebView view) {
@@ -265,6 +352,7 @@ public class MainActivity extends BridgeActivity {
                 "function bestVid(){var vs=document.querySelectorAll('video'),b=null,bs=-1;for(var i=0;i<vs.length;i++){var v=vs[i],r=v.getBoundingClientRect(),sc=r.width*r.height+((!v.paused&&!v.ended&&v.readyState>=2)?2e6:0)+(v.duration>10?5e5:0);if(sc>bs){bs=sc;b=v;}}return b;}" +
                 "function bestIframe(){var fs=document.querySelectorAll('iframe'),b=null,bs=0;for(var i=0;i<fs.length;i++){var f=fs[i],r=f.getBoundingClientRect();if(r.width<240||r.height<140)continue;var s=(f.src||'').toLowerCase();if(/doubleclick|adservice|facebook|disqus|comment/.test(s))continue;var sc=r.width*r.height+(/embed|player|stream|video|m3u8|hls|hydrax|abyss|youtube|vimeo|ok\\.ru/.test(s)?1.5e6:0)+(f.hasAttribute('allowfullscreen')?6e5:0);if(sc>bs){bs=sc;b=f;}}return b;}" +
                 "function findTarget(){var v=bestVid();if(v){for(var i=0;i<WRAP_SELS.length;i++){var m=v.closest(WRAP_SELS[i]);if(m&&m!==document.body)return m;}return v;}return bestIframe();}" +
+                "window.__cfResumeIfPaused=function(){var v=bestVid();if(v&&v.paused&&!v.ended&&v.currentTime>0){try{v.play();}catch(e){}}};" +
                 "window.__cfToggleFocus=function(en){" +
                 "  var old=document.getElementById('__cf_mob_focus');if(old)old.remove();" +
                 "  if(focused){focused.removeAttribute('data-cf-f');focused=null;}" +
@@ -305,6 +393,7 @@ public class MainActivity extends BridgeActivity {
         public void onVideoState(boolean hasVideo, boolean hasDirectVideo, boolean isPlaying,
                                  double currentTime, double duration, String title, String url,
                                  boolean focusOn, boolean maskOn) {
+            lastKnownVideoPlaying = isPlaying;
             try {
                 JSONObject obj = new JSONObject();
                 obj.put("hasVideo", hasVideo);
@@ -397,7 +486,10 @@ public class MainActivity extends BridgeActivity {
                     if (movieWebView.getVisibility() != View.VISIBLE) {
                         movieWebView.setVisibility(View.VISIBLE);
                     }
-                    movieWebView.bringToFront();
+                    ViewGroup parent = (ViewGroup) movieWebView.getParent();
+                    if (parent != null && parent.indexOfChild(movieWebView) != parent.getChildCount() - 1) {
+                        movieWebView.bringToFront();
+                    }
                 }
             });
         }
@@ -409,7 +501,11 @@ public class MainActivity extends BridgeActivity {
                 if (movieWebView == null) return;
                 movieWebView.setVisibility(visible ? View.VISIBLE : View.GONE);
                 if (visible) {
-                    movieWebView.bringToFront();
+                    movieWebView.onResume();
+                    ViewGroup parent = (ViewGroup) movieWebView.getParent();
+                    if (parent != null && parent.indexOfChild(movieWebView) != parent.getChildCount() - 1) {
+                        movieWebView.bringToFront();
+                    }
                 }
             });
         }
@@ -475,106 +571,289 @@ public class MainActivity extends BridgeActivity {
     }
 
     // =========================================================================
-    // NATIVE ANDROID SPEECH RECOGNIZER (100% Free, Zero API Key)
+    // ZERO-AUDIOFOCUS NATIVE AUDIO CAPTURE BRIDGE (NEVER PAUSES MOVIE VIDEO!)
     // =========================================================================
 
-    private void startRecognizerInternal() {
+    private void beginAudioCaptureFlow(String requestedMode) {
         mainHandler.post(() -> {
-            if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-                keepListening = false;
-                emitSpeechEvent("error", "Thiết bị Android chưa bật dịch vụ nhận diện giọng nói Google.");
-                return;
-            }
+            pendingCaptureMode = (requestedMode == null || requestedMode.trim().isEmpty())
+                    ? "playback"
+                    : requestedMode.trim();
 
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
                     != PackageManager.PERMISSION_GRANTED) {
+                pendingStartAfterPermission = true;
+                resumeVideoAfterConsent = lastKnownVideoPlaying;
+                emitAudioStatus(pendingCaptureMode, "Đang xin quyền thu âm thanh để nghe lời thoại phim...");
                 ActivityCompat.requestPermissions(
                         this,
                         new String[]{Manifest.permission.RECORD_AUDIO},
                         AUDIO_PERMISSION_REQUEST_CODE
                 );
-                emitSpeechEvent("status", "Đang xin quyền Microphone trên điện thoại...");
                 return;
             }
 
-            if (speechRecognizer == null) {
-                speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
-                speechRecognizer.setRecognitionListener(new RecognitionListener() {
-                    @Override public void onReadyForSpeech(Bundle params) {
-                        emitSpeechEvent("status", "listening");
-                    }
-                    @Override public void onBeginningOfSpeech() {}
-                    @Override public void onRmsChanged(float rmsdB) {
-                        float norm = Math.max(0f, Math.min(1f, (rmsdB + 2f) / 12f));
-                        emitSpeechEvent("rms", String.valueOf(norm));
-                    }
-                    @Override public void onBufferReceived(byte[] buffer) {}
-                    @Override public void onEndOfSpeech() {}
-                    @Override public void onError(int error) {
-                        if (!keepListening) return;
-                        if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
-                            keepListening = false;
-                            emitSpeechEvent("error", "Chưa cấp quyền Microphone cho CineFlow.");
-                            return;
-                        }
-                        mainHandler.postDelayed(() -> {
-                            if (keepListening) startRecognizerInternal();
-                        }, 450);
-                    }
-                    @Override public void onResults(Bundle results) {
-                        ArrayList<String> matches = results != null
-                                ? results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                                : null;
-                        if (matches != null && !matches.isEmpty() && matches.get(0) != null && !matches.get(0).trim().isEmpty()) {
-                            emitSpeechEvent("final", matches.get(0).trim());
-                        }
-                        if (keepListening) {
-                            mainHandler.postDelayed(() -> {
-                                if (keepListening) startRecognizerInternal();
-                            }, 200);
-                        }
-                    }
-                    @Override public void onPartialResults(Bundle partialResults) {
-                        ArrayList<String> matches = partialResults != null
-                                ? partialResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                                : null;
-                        if (matches != null && !matches.isEmpty() && matches.get(0) != null) {
-                            emitSpeechEvent("partial", matches.get(0).trim());
-                        }
-                    }
-                    @Override public void onEvent(int eventType, Bundle params) {}
-                });
-            }
-
-            try {
-                Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, currentLang);
-                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, currentLang);
-                intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
-                intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
-                speechRecognizer.startListening(intent);
-            } catch (Exception e) {
-                emitSpeechEvent("error", "Không thể bật nhận diện giọng nói: " + e.getMessage());
-            }
-        });
-    }
-
-    private void stopRecognizerInternal() {
-        keepListening = false;
-        mainHandler.post(() -> {
-            if (speechRecognizer != null) {
-                try {
-                    speechRecognizer.stopListening();
-                    speechRecognizer.cancel();
-                    speechRecognizer.destroy();
-                } catch (Exception ignored) {
+            if ("playback".equals(pendingCaptureMode) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+                if (mpm != null) {
+                    resumeVideoAfterConsent = lastKnownVideoPlaying;
+                    emitAudioStatus("playback", "Bấm 'Bắt đầu ngay' để thu âm thanh trực tiếp trong phim (không làm dừng phim)...");
+                    startActivityForResult(mpm.createScreenCaptureIntent(), MEDIA_PROJECTION_REQUEST_CODE);
+                    return;
                 }
-                speechRecognizer = null;
             }
-            emitSpeechEvent("status", "stopped");
+
+            launchMicCaptureService();
         });
     }
+
+    private void launchPlaybackCaptureService(int resultCode, Intent projectionData) {
+        Intent svc = new Intent(this, MovieAudioCaptureService.class);
+        svc.setAction(MovieAudioCaptureService.ACTION_START);
+        svc.putExtra(MovieAudioCaptureService.EXTRA_MODE, "playback");
+        svc.putExtra(MovieAudioCaptureService.EXTRA_RESULT_CODE, resultCode);
+        svc.putExtra(MovieAudioCaptureService.EXTRA_PROJECTION_DATA, projectionData);
+        ContextCompat.startForegroundService(this, svc);
+        scheduleOneShotResumeIfNeeded();
+    }
+
+    private void launchMicCaptureService() {
+        Intent svc = new Intent(this, MovieAudioCaptureService.class);
+        svc.setAction(MovieAudioCaptureService.ACTION_START);
+        svc.putExtra(MovieAudioCaptureService.EXTRA_MODE, "mic");
+        startService(svc);
+        scheduleOneShotResumeIfNeeded();
+    }
+
+    private void scheduleOneShotResumeIfNeeded() {
+        if (!resumeVideoAfterConsent) return;
+        resumeVideoAfterConsent = false;
+        mainHandler.postDelayed(() -> {
+            if (movieWebView != null) {
+                movieWebView.evaluateJavascript("window.__cfResumeIfPaused&&window.__cfResumeIfPaused();", null);
+            }
+        }, 300);
+    }
+
+    private void stopAudioCaptureService() {
+        pendingStartAfterPermission = false;
+        resumeVideoAfterConsent = false;
+        mainHandler.post(() -> {
+            try {
+                Intent svc = new Intent(this, MovieAudioCaptureService.class);
+                svc.setAction(MovieAudioCaptureService.ACTION_STOP);
+                startService(svc);
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
+    private class AndroidAudioCaptureBridge {
+        @JavascriptInterface
+        public boolean isAvailable() {
+            return true;
+        }
+
+        @JavascriptInterface
+        public boolean supportsInternalCapture() {
+            return Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q;
+        }
+
+        @JavascriptInterface
+        public void start(String mode) {
+            beginAudioCaptureFlow(mode);
+        }
+
+        @JavascriptInterface
+        public void stop() {
+            stopAudioCaptureService();
+        }
+    }
+
+    // =========================================================================
+    // NATIVE CORS-FREE MULTI-POOL HTTP TRANSLATOR (Android WebView never fails CORS!)
+    // =========================================================================
+
+    private String inferScriptSourceLang(String text, String fallback) {
+        if (fallback != null && !fallback.isEmpty() && !"auto".equalsIgnoreCase(fallback)) {
+            return fallback;
+        }
+        if (text == null) return "auto";
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if ((c >= 0x3040 && c <= 0x30FF)) return "ja";
+            if ((c >= 0xAC00 && c <= 0xD7AF) || (c >= 0x1100 && c <= 0x11FF)) return "ko";
+            if (c >= 0x0E00 && c <= 0x0E7F) return "th";
+            if (c >= 0x0400 && c <= 0x04FF) return "ru";
+        }
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c >= 0x4E00 && c <= 0x9FFF) return "zh-CN";
+        }
+        return "auto";
+    }
+
+    private String httpGetString(String urlStr) throws Exception {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(urlStr);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(3500);
+            conn.setReadTimeout(4500);
+            conn.setRequestProperty("User-Agent", CHROME_UA);
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) {
+                throw new Exception("HTTP " + code);
+            }
+            InputStream is = conn.getInputStream();
+            BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null) {
+                sb.append(line);
+            }
+            br.close();
+            return sb.toString();
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private String[] queryGoogleDictNative(String base, String text, String sl, String tl) throws Exception {
+        String url = base + "?client=dict-chrome-ex&sl="
+                + URLEncoder.encode(sl, "UTF-8")
+                + "&tl=" + URLEncoder.encode(tl, "UTF-8")
+                + "&q=" + URLEncoder.encode(text, "UTF-8");
+        String body = httpGetString(url);
+        JSONArray arr = new JSONArray(body);
+        String translated = "";
+        String detected = sl;
+        if (arr.length() > 0) {
+            Object first = arr.get(0);
+            if (first instanceof String) {
+                translated = (String) first;
+            } else if (first instanceof JSONArray) {
+                JSONArray inner = (JSONArray) first;
+                if (inner.length() > 0) translated = inner.optString(0, "");
+                if (inner.length() > 1) {
+                    String det = inner.optString(1, "");
+                    if (!det.isEmpty()) detected = det;
+                }
+            }
+        }
+        if (translated == null || translated.trim().isEmpty()) {
+            throw new Exception("Empty dict result");
+        }
+        return new String[]{translated.trim(), detected};
+    }
+
+    private String[] queryGoogleGtxNative(String text, String sl, String tl) throws Exception {
+        String url = "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&sl="
+                + URLEncoder.encode(sl, "UTF-8")
+                + "&tl=" + URLEncoder.encode(tl, "UTF-8")
+                + "&q=" + URLEncoder.encode(text, "UTF-8");
+        String body = httpGetString(url);
+        JSONArray root = new JSONArray(body);
+        JSONArray segs = root.optJSONArray(0);
+        StringBuilder sb = new StringBuilder();
+        if (segs != null) {
+            for (int i = 0; i < segs.length(); i++) {
+                JSONArray seg = segs.optJSONArray(i);
+                if (seg != null && seg.length() > 0) {
+                    sb.append(seg.optString(0, ""));
+                }
+            }
+        }
+        String translated = sb.toString().trim();
+        if (translated.isEmpty()) throw new Exception("Empty GTX result");
+        String detected = root.optString(2, sl);
+        return new String[]{translated, detected};
+    }
+
+    private String[] translateNativeResilient(String text, String sl, String tl) throws Exception {
+        String[] endpoints = new String[]{
+                "https://clients5.google.com/translate_a/t",
+                "https://translate.googleapis.com/translate_a/t"
+        };
+        for (String ep : endpoints) {
+            try {
+                return queryGoogleDictNative(ep, text, sl, tl);
+            } catch (Exception ignored) {
+            }
+        }
+        try {
+            return queryGoogleGtxNative(text, sl, tl);
+        } catch (Exception ignored) {
+        }
+        String mmSource = "auto".equalsIgnoreCase(sl) ? "en" : sl;
+        String mmUrl = "https://api.mymemory.translated.net/get?q="
+                + URLEncoder.encode(text, "UTF-8")
+                + "&langpair=" + URLEncoder.encode(mmSource + "|" + tl, "UTF-8");
+        String mmBody = httpGetString(mmUrl);
+        JSONObject mmJson = new JSONObject(mmBody);
+        JSONObject respData = mmJson.optJSONObject("responseData");
+        String translated = respData != null ? respData.optString("translatedText", "").trim() : "";
+        if (translated.isEmpty()) throw new Exception("Empty MyMemory result");
+        return new String[]{translated, mmSource};
+    }
+
+    private class AndroidTranslateBridge {
+        @JavascriptInterface
+        public boolean isAvailable() {
+            return true;
+        }
+
+        @JavascriptInterface
+        public void translate(String reqId, String text, String sourceLang, String targetLang, String prevContextLine) {
+            translateExecutor.execute(() -> {
+                JSONObject res = new JSONObject();
+                try {
+                    res.put("id", reqId);
+                    String clean = text == null ? "" : text.trim();
+                    if (clean.isEmpty()) {
+                        res.put("translatedText", "");
+                        emitEventToReact("cineflow-android-translate", res);
+                        return;
+                    }
+                    String sl = inferScriptSourceLang(clean, sourceLang);
+                    String tl = (targetLang == null || targetLang.trim().isEmpty()) ? "vi" : targetLang.trim();
+
+                    String[] out = null;
+                    if (prevContextLine != null && !prevContextLine.trim().isEmpty()
+                            && prevContextLine.length() <= 160 && clean.length() <= 140 && !clean.contains("\n")) {
+                        try {
+                            String[] combined = translateNativeResilient(prevContextLine.trim() + "\n" + clean, sl, tl);
+                            String[] parts = combined[0].split("\\r?\\n");
+                            if (parts.length >= 2) {
+                                String lastLine = parts[parts.length - 1].trim();
+                                if (!lastLine.isEmpty()) {
+                                    out = new String[]{lastLine, combined[1]};
+                                }
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
+
+                    if (out == null) {
+                        out = translateNativeResilient(clean, sl, tl);
+                    }
+                    res.put("translatedText", out[0]);
+                    res.put("detectedLang", out[1]);
+                } catch (Exception e) {
+                    try {
+                        res.put("error", e.getMessage() != null ? e.getMessage() : "Translate failed");
+                    } catch (Exception ignored) {
+                    }
+                }
+                emitEventToReact("cineflow-android-translate", res);
+            });
+        }
+    }
+
+    // =========================================================================
+    // ACTIVITY LIFECYCLE & PERMISSION / PROJECTION CALLBACKS
+    // =========================================================================
 
     @Override
     public void onBackPressed() {
@@ -592,19 +871,34 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == AUDIO_PERMISSION_REQUEST_CODE && keepListening) {
+        if (requestCode == AUDIO_PERMISSION_REQUEST_CODE && pendingStartAfterPermission) {
+            pendingStartAfterPermission = false;
             if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                startRecognizerInternal();
+                beginAudioCaptureFlow(pendingCaptureMode);
             } else {
-                keepListening = false;
-                emitSpeechEvent("error", "Bạn chưa cấp quyền Microphone để nghe lời thoại phim.");
+                emitAudioError("Bạn chưa cấp quyền thu âm (Microphone) cho CineFlow.");
+            }
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == MEDIA_PROJECTION_REQUEST_CODE) {
+            if (resultCode == Activity.RESULT_OK && data != null) {
+                launchPlaybackCaptureService(resultCode, data);
+            } else {
+                emitAudioStatus("mic", "Đã bỏ qua thu âm nội bộ → Tự chuyển sang Micro (không làm dừng phim)...");
+                launchMicCaptureService();
             }
         }
     }
 
     @Override
     public void onDestroy() {
-        stopRecognizerInternal();
+        stopAudioCaptureService();
+        MovieAudioCaptureService.setListener(null);
+        translateExecutor.shutdownNow();
         if (movieWebView != null) {
             try {
                 movieWebView.stopLoading();
@@ -614,24 +908,5 @@ public class MainActivity extends BridgeActivity {
             movieWebView = null;
         }
         super.onDestroy();
-    }
-
-    private class AndroidSpeechBridge {
-        @JavascriptInterface
-        public boolean isAvailable() {
-            return SpeechRecognizer.isRecognitionAvailable(MainActivity.this);
-        }
-
-        @JavascriptInterface
-        public void start(String lang) {
-            currentLang = (lang == null || lang.trim().isEmpty()) ? "en-US" : lang.trim();
-            keepListening = true;
-            startRecognizerInternal();
-        }
-
-        @JavascriptInterface
-        public void stop() {
-            stopRecognizerInternal();
-        }
     }
 }

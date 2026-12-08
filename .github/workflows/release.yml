@@ -138,6 +138,6 @@ jobs:
             ### Điểm nổi bật
             - Quản lý danh sách link trang web chiếu phim trên PC, bấm vào mở web ngay kèm chặn popup.
             - Chia màn hình **Trên chiếu phim (hỗ trợ phóng to riêng khung video)** — **Dưới khung lời thoại & dịch chuẩn**.
-            - **100% miễn phí không cần API Key**: tự bắt phụ đề trang web + nhận diện giọng nói phim cục bộ (Local Whisper trên PC, Android SpeechRecognizer trên Mobile) + tự dịch miễn phí.
+            - **100% miễn phí không cần API Key**: tự bắt phụ đề trang web + nhận diện giọng nói phim cục bộ (Local Whisper trên PC, thu âm thanh phim nội bộ không dừng video + Whisper AI chạy nền trên Android Mobile) + tự dịch miễn phí.
             - Toàn bộ dữ liệu, cookie, cache và mô hình Whisper lưu ngay trong thư mục `CineFlow-Data` cạnh tệp `CineFlow.exe` (không ghi sang `C:\Users\...\AppData`).
           files: release-assets/*
