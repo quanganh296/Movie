@@ -41,7 +41,7 @@ jobs:
         with:
           name: windows-exe
           path: |
-            release/CineFlow-Portable-*.exe
+            release/CineFlow-Portable-Win64-*.zip
             release/CineFlow-Setup-*.exe
 
   build-android:
@@ -122,13 +122,13 @@ jobs:
           body: |
             ## Tải về CineFlow — Xem Phim Web & Dịch Lời Thoại Chuẩn Nhất (Miễn phí không cần API)
 
-            - **PC Windows (Chạy ngay không cần cài)**: tải `CineFlow-Portable-*.exe`
-            - **PC Windows (Bộ cài đặt)**: tải `CineFlow-Setup-*.exe`
-            - **Điện thoại Android**: tải `CineFlow-Mobile-*.apk` và bấm cài đặt trực tiếp.
+            - **PC Windows (Bản Portable chạy ngay trên ổ D/bất kỳ thư mục nào, không ghi vào ổ C)**: tải `CineFlow-Portable-Win64-*.zip`, giải nén và mở `CineFlow.exe`.
+            - **PC Windows (Bộ cài đặt `.exe`)**: tải `CineFlow-Setup-*.exe` (cho phép chọn thư mục cài đặt ở ổ D).
+            - **Điện thoại Android (`.apk`)**: tải `CineFlow-Mobile-*.apk` và bấm cài đặt trực tiếp.
 
             ### Điểm nổi bật
             - Quản lý danh sách link trang web chiếu phim trên PC, bấm vào mở web ngay kèm chặn popup.
             - Chia màn hình **Trên chiếu phim (hỗ trợ phóng to riêng khung video)** — **Dưới khung lời thoại & dịch chuẩn**.
             - **100% miễn phí không cần API Key**: tự bắt phụ đề trang web + nhận diện giọng nói phim cục bộ (Local Whisper trên PC, Android SpeechRecognizer trên Mobile) + tự dịch miễn phí.
-            - Tùy chọn gắn thêm **Gemini AI / OpenAI / Groq / DeepSeek** trong Cài đặt nếu muốn dịch ngữ cảnh nâng cao.
+            - Toàn bộ dữ liệu, cookie, cache và mô hình Whisper lưu ngay trong thư mục `CineFlow-Data` cạnh tệp `CineFlow.exe` (không ghi sang `C:\Users\...\AppData`).
           files: release-assets/*

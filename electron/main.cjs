@@ -1,9 +1,42 @@
 const { app, BrowserWindow, ipcMain, shell, session, desktopCapturer, net } = require('electron');
+const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const http = require('http');
 const { pathToFileURL } = require('url');
 const { transcribeLocalPcm, getWhisperPipeline } = require('./local-whisper.cjs');
+
+// Keep ALL app data, cookies, cache, logs, temp, and local Whisper models strictly inside
+// the app's own folder (e.g. D:\PrivateApp\Movie\CineFlow-Data) — NEVER write to C:\Users\...\AppData!
+const appDataRoot = process.env.CINEFLOW_DATA_DIR
+  ? path.resolve(process.env.CINEFLOW_DATA_DIR)
+  : process.env.PORTABLE_EXECUTABLE_DIR
+    ? path.join(process.env.PORTABLE_EXECUTABLE_DIR, 'CineFlow-Data')
+    : app.isPackaged
+      ? path.join(path.dirname(process.execPath), 'CineFlow-Data')
+      : path.join(__dirname, '..', 'CineFlow-Data');
+
+const localUserDataDir = path.join(appDataRoot, 'userData');
+const localSessionDataDir = path.join(appDataRoot, 'sessionData');
+const localCacheDir = path.join(appDataRoot, 'cache');
+const localTempDir = path.join(appDataRoot, 'temp');
+const localLogsDir = path.join(appDataRoot, 'logs');
+
+for (const dir of [localUserDataDir, localSessionDataDir, localCacheDir, localTempDir, localLogsDir]) {
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch {
+    // ignore if directory cannot be created
+  }
+}
+
+process.env.TEMP = localTempDir;
+process.env.TMP = localTempDir;
+app.setPath('userData', localUserDataDir);
+app.setPath('sessionData', localSessionDataDir);
+app.setPath('cache', localCacheDir);
+app.setPath('temp', localTempDir);
+app.setAppLogsPath(localLogsDir);
 
 const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged;
 const WEBVIEW_PARTITION = 'persist:cineflow_apps';

@@ -8,9 +8,9 @@
 
 | Nền tảng | Tệp tải về | Ghi chú |
 | :--- | :--- | :--- |
-| **PC Windows (Chạy ngay)** | **[CineFlow-Portable-1.0.0.exe](https://github.com/quanganh296/Movie/releases/latest/download/CineFlow-Portable-1.0.0.exe)** | Bấm đúp chạy ngay không cần cài đặt |
-| **PC Windows (Bộ cài đặt)** | **[CineFlow-Setup-1.0.0.exe](https://github.com/quanganh296/Movie/releases/latest/download/CineFlow-Setup-1.0.0.exe)** | Cài vào Windows & tạo shortcut Desktop |
-| **Điện thoại Android** | **[CineFlow-Mobile-1.0.0.apk](https://github.com/quanganh296/Movie/releases/latest/download/CineFlow-Mobile-1.0.0.apk)** | Chép sang Android và bấm cài trực tiếp |
+| **PC Windows (Bộ cài `.exe`)** | **[CineFlow-Setup-1.0.1.exe](https://github.com/quanganh296/Movie/releases/latest/download/CineFlow-Setup-1.0.1.exe)** | Cài vào thư mục bạn chọn (VD: ổ D), dữ liệu lưu ngay cạnh app |
+| **PC Windows (Portable `.zip`)** | **[CineFlow-Portable-Win64-1.0.1.zip](https://github.com/quanganh296/Movie/releases/latest/download/CineFlow-Portable-Win64-1.0.1.zip)** | Giải nén ở ổ D rồi mở `CineFlow.exe` trực tiếp, không giải nén ra ổ C |
+| **Điện thoại Android (`.apk`)** | **[CineFlow-Mobile-1.0.1.apk](https://github.com/quanganh296/Movie/releases/latest/download/CineFlow-Mobile-1.0.1.apk)** | Chép sang Android và bấm cài trực tiếp |
 
 ---
 

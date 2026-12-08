@@ -1,6 +1,11 @@
 # Dependencies
 node_modules/
 
+# Local caches & portable runtime data (kept strictly on Drive D, never committed)
+.cache/
+CineFlow-Data/
+.cineflow-data/
+
 # Build outputs (published via GitHub Releases to avoid GitHub 100MB file limit)
 dist/
 release/

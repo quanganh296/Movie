@@ -10,19 +10,23 @@ files:
   - "!node_modules/onnxruntime-node/bin/napi-v6/darwin/**"
   - "!node_modules/onnxruntime-node/bin/napi-v6/linux/**"
   - "!node_modules/onnxruntime-node/bin/napi-v6/win32/arm64/**"
-  - "!node_modules/@img/**"
-  - "!node_modules/sharp/**"
+  - "!node_modules/@img/sharp-wasm32/**"
+  - "!node_modules/@img/sharp-darwin*/**"
+  - "!node_modules/@img/sharp-linux*/**"
+  - "!node_modules/@img/sharp-win32-arm64/**"
+  - "!node_modules/@img/sharp-win32-ia32/**"
 asarUnpack:
   - "node_modules/onnxruntime-node/**"
   - "node_modules/@huggingface/transformers/**"
+  - "node_modules/sharp/**"
+  - "node_modules/@img/**"
 win:
   signAndEditExecutable: false
+  artifactName: CineFlow-Portable-Win64-${version}.${ext}
   target:
     - nsis
-    - portable
+    - zip
 nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true
   artifactName: CineFlow-Setup-${version}.exe
-portable:
-  artifactName: CineFlow-Portable-${version}.exe

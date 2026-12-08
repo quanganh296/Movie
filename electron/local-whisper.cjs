@@ -3,6 +3,7 @@
  * Runs 100% locally via @huggingface/transformers + native ONNX Runtime (Windows x64).
  * ZERO API KEY REQUIRED • 100% FREE • 99 LANGUAGES
  */
+const fs = require('fs');
 const path = require('path');
 const { app } = require('electron');
 
@@ -70,8 +71,10 @@ async function getWhisperPipeline(modelSize = 'tiny', onProgress) {
   cachedModelId = modelId;
   cachedPipelinePromise = (async () => {
     const { pipeline, env } = await import('@huggingface/transformers');
-    // Persist model cache inside Electron userData (always writable in packaged .exe!)
-    env.cacheDir = path.join(app.getPath('userData'), 'whisper-models');
+    // Persist model cache strictly inside app's local userData folder (Drive D, never Drive C!)
+    const whisperCacheDir = path.join(app.getPath('userData'), 'whisper-models');
+    fs.mkdirSync(whisperCacheDir, { recursive: true });
+    env.cacheDir = whisperCacheDir;
     env.allowLocalModels = true;
     env.allowRemoteModels = true;
 
